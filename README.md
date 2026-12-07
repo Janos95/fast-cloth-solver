@@ -77,10 +77,12 @@ Official NeDO baseline measured with `nedo.solver.Solver` + `checkpoints/2026-12
 
 ## WebGPU Backend & Live Dual-Engine Demo (`web/`)
 
-`web/` adds a portable, pure-WGSL **CB-LBFGS (`M = 6`)** WebGPU backend ([`web/shaders/cblbfgs.wgsl`](web/shaders/cblbfgs.wgsl), [`web/engine_bridge.js`](web/engine_bridge.js)) and recreates NeDO's published in-browser Squishy Ball demo ([`web/index.html`](web/index.html)) with a **live engine toggle (`CB-LBFGS (Ours)` ↔ `NeDO (GNN)`)** and an inline **Benchmark Both** button.
+- **Live Demo (GitHub Pages)**: **https://janos95.github.io/fast-cloth-solver/** (requires a WebGPU-capable browser such as Chrome, Edge, or Safari)
 
-- **Minimum WebGPU spec compliant**: strictly `<= 8` storage buffers per shader stage, `<= 1 KB` workgroup memory, 100% static WGSL uniformity, and zero elastic atomics (per-vertex CSR gather for tet volumetric SPD + sparse normal/friction self-contact Hessian).
-- **Apples-to-apples engine swap**: `DualEngineSolver` extends NeDO's published `NedoSolver` and shares 100% of the mesh (`ball_2k.nedo`), Stable Neo-Hookean tet elasticity, VT/EE self-contact & Coulomb friction, BVH broadphase, DAT truncation, and PBR renderer—swapping only the optimizer iteration (`encodeOneCblbfgsIteration` vs. `encodeOneNeDOIteration`).
+`web/` adds a portable, fused pure-WGSL **CB-LBFGS (`M = 6`)** WebGPU backend ([`web/shaders/cblbfgs.wgsl`](web/shaders/cblbfgs.wgsl), [`web/engine_bridge.js`](web/engine_bridge.js)) and recreates NeDO's published in-browser Squishy Ball demo ([`web/index.html`](web/index.html)) with a **live engine toggle (`CB-LBFGS (Ours)` ↔ `NeDO (GNN)`)** and an inline **Benchmark Both** button.
+
+- **Fused, minimum-spec-compliant WGSL**: strictly `<= 8` storage buffers per shader stage and `<= 4 KB` workgroup memory, zero float CAS loops (lock-free linked-list contact nodes carry both `vec3` gradient and exact normal+friction `Sym3` Hessian), interleaved `[grad.xyz, volVec.xyz]` tet-corner CSR gather (`wg=32`), iter-0 specialized fast path (skips reset/reduce/6×6 solve), 12-lane batched workgroup reduction with uniform `maxSlots` bound (`3.5×` fewer barriers), and 4-way cooperative block reduction (`wg=256`).
+- **Apples-to-apples engine swap**: `DualEngineSolver` extends NeDO's published `NedoSolver` and shares 100% of the mesh (`ball_2k.nedo`), Stable Neo-Hookean tet elasticity, VT/EE self-contact & Coulomb friction, BVH broadphase, DAT truncation, and PBR renderer—swapping only the optimizer & gradient/Hessian assembly.
 
 ### Running the WebGPU Demo & Dawn Benchmark
 
@@ -95,6 +97,9 @@ python3 -m http.server 8000 --directory web
 # 3) Run the headless Native WebGPU (Google Dawn / Vulkan) benchmark
 #    (requires `npm install webgpu` in web/ or NODE_PATH)
 node web/bench_dawn.mjs
+
+# 4) Redeploy the static web demo to GitHub Pages (orphan `gh-pages` branch)
+./web/deploy_pages.sh
 ```
 
 ### 3-Way Performance Comparison on `ball_2k.nedo` (RTX 4070 Ti SUPER)
@@ -103,11 +108,14 @@ Exact published browser demo mesh (`2,068` verts, `5,863` tets, `E = 100 kPa`, `
 
 | `K` | WebGPU/Dawn `NeDO (GNN)` | WebGPU/Dawn `CB-LBFGS (Ours)` | Dawn CB-LBFGS vs. NeDO | Native CUDA `CB-LBFGS` | CUDA vs. Dawn CB-LBFGS |
 |---:|---:|---:|---:|---:|---:|
-| **5** | 91.6 FPS (`1.091 ms/sub`) | **100.0 FPS** (`1.000 ms/sub`) | **1.09×** | **433.0 FPS** (`0.231 ms/sub`) | **4.33×** *(see note)* |
-| **10** | 60.4 FPS (`1.656 ms/sub`) | **74.4 FPS** (`1.345 ms/sub`) | **1.23×** | **252.9 FPS** (`0.395 ms/sub`) | **3.40×** |
-| **20** | 35.1 FPS (`2.849 ms/sub`) | **49.3 FPS** (`2.029 ms/sub`) | **1.40×** | **117.5 FPS** (`0.851 ms/sub`) | **2.38×** |
-| **30** | 24.6 FPS (`4.062 ms/sub`) | **35.6 FPS** (`2.805 ms/sub`) | **1.45×** | **85.4 FPS** (`1.171 ms/sub`) | **2.40×** |
+| **5** | 91.4 FPS (`1.094 ms/sub`) | **123.4 FPS** (`0.810 ms/sub`) | **1.35×** | **433.0 FPS** (`0.231 ms/sub`) | **3.51×** *(see note)* |
+| **10** | 60.5 FPS (`1.653 ms/sub`) | **89.9 FPS** (`1.113 ms/sub`) | **1.49×** | **252.9 FPS** (`0.395 ms/sub`) | **2.81×** |
+| **20** | 35.1 FPS (`2.849 ms/sub`) | **59.4 FPS** (`1.683 ms/sub`) | **1.69×** | **117.5 FPS** (`0.851 ms/sub`) | **1.98×** |
+| **30** | 24.7 FPS (`4.055 ms/sub`) | **43.3 FPS** (`2.308 ms/sub`) | **1.76×** | **85.4 FPS** (`1.171 ms/sub`) | **1.97×** |
 
-- **Per-iteration micro-profile on Dawn (`ball_2k` @ step 150, 200-call average)**: `encodeGradient = 23.1 µs`, `encodeDetect = 10.2 µs`, `CB-LBFGS + DAT = 72.1 µs` vs. `NeDO GNN + DAT = 96.6 µs` (and ~`32 µs/iter` total slope in Native CUDA C++17 with CUDA 12.8 conditional graphs).
-- **Dawn benchmark notes**: Native Dawn runs with `enable-dawn-features=skip_validation` to measure true GPU Vulkan compute throughput (default `dawn.node` CPU validation adds ~30× host overhead); Dawn Vulkan reports `shader-f16=false`, so NeDO runs its FP32 `weights_9d.nedo` path (matching our FP32 CB-LBFGS). At `K=5, 10`, Native CUDA's larger speedup (`3.4×–4.3×`) also reflects fewer predictor/broadphase refreshes (CUDA's 1-pass predictor vs. WebGPU `NedoSolver`'s 8-pass predictor + per-iteration BVH refit); at `K=20, 30`, the steady-state CUDA-vs-Dawn gap is **~2.4×**.
+- **GPU-timestamp profile impact (Dawn `timestamp-query` @ peak impact, step 120)**:
+  - Fusing Gradient + 3×3 Hessian and replacing float CAS loops with lock-free contact nodes cut Gradient+Hessian from **`61.3 µs`** (9 kernels) to **`24–27 µs`** (5 kernels; self-contact VT+EE dropped **6.0×** from `35.4 µs` to `5.9 µs`).
+  - Specializing `iter = 0` (`0.98 µs`) and batching `cblbfgs_reduce` into 12-lane trees with uniform `maxSlots` cut reduce from **`11.1 µs`** to **`1.3–5.9 µs`**, lifting end-to-end WebGPU throughput by **+21% to +23%** across all `K` and bringing steady-state WebGPU (`K = 20, 30`) within **~1.97×** of Native CUDA C++17.
+- **Dawn benchmark notes**: Native Dawn runs with `enable-dawn-features=skip_validation` to measure true GPU Vulkan compute throughput (default `dawn.node` CPU validation adds ~30× host overhead); Dawn Vulkan reports `shader-f16=false`, so NeDO runs its FP32 `weights_9d.nedo` path (matching our FP32 CB-LBFGS). At `K=5, 10`, Native CUDA's larger speedup (`2.8×–3.5×`) also reflects fewer predictor/broadphase refreshes (CUDA's 1-pass predictor vs. WebGPU `NedoSolver`'s 8-pass predictor + per-iteration BVH refit).
+
 

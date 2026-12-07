@@ -1,5 +1,5 @@
 // =========================================================================
-// DualEngineSolver: swaps cleanly between our pure-WGSL CB-LBFGS (M = 6)
+// DualEngineSolver: swaps cleanly between our fused pure-WGSL CB-LBFGS (M = 6)
 // backend and NeDO's published WebGPU GNN backend on the exact same mesh,
 // physics energy, self-contact, BVH broadphase, DAT, and PBR renderer.
 // =========================================================================
@@ -43,30 +43,33 @@ async function getCblbfgsPipelines(device) {
                     compute: { module: mod, entryPoint: ep },
                 });
             const [
-                pResetStep,
-                pTetHdiag,
-                pGatherHdiag,
-                pContactHdiagVT,
-                pContactHdiagEE,
+                pTetGradHdiag,
+                pContactVTGradHdiag,
+                pContactEEGradHdiag,
+                pGatherGradHdiag,
+                pVertexEnergyHdiag,
+                pApplyIter0,
                 pReduce,
                 pFinishSolve,
                 pApplyDatInit,
             ] = await Promise.all([
-                mk("cblbfgs_reset_step"),
-                mk("cblbfgs_tet_hdiag"),
-                mk("cblbfgs_gather_hdiag"),
-                mk("cblbfgs_contact_hdiag_vt"),
-                mk("cblbfgs_contact_hdiag_ee"),
+                mk("cb_tet_grad_hdiag"),
+                mk("cb_contact_vt_grad_hdiag"),
+                mk("cb_contact_ee_grad_hdiag"),
+                mk("cb_gather_grad_hdiag"),
+                mk("cb_vertex_energy_hdiag"),
+                mk("cblbfgs_apply_iter0_dat_init"),
                 mk("cblbfgs_reduce"),
                 mk("cblbfgs_finish_solve"),
                 mk("cblbfgs_apply_dat_init"),
             ]);
             return {
-                pResetStep,
-                pTetHdiag,
-                pGatherHdiag,
-                pContactHdiagVT,
-                pContactHdiagEE,
+                pTetGradHdiag,
+                pContactVTGradHdiag,
+                pContactEEGradHdiag,
+                pGatherGradHdiag,
+                pVertexEnergyHdiag,
+                pApplyIter0,
                 pReduce,
                 pFinishSolve,
                 pApplyDatInit,
@@ -83,6 +86,8 @@ function makeBuf(device, size, usage, label, initData) {
     if (initData) device.queue.writeBuffer(buf, 0, initData);
     return buf;
 }
+
+const MAX_CONTRIBS = 262144;
 
 export class DualEngineSolver extends NedoSolver {
     static async create(device, mesh, weights, params = {}) {
@@ -111,6 +116,8 @@ export class DualEngineSolver extends NedoSolver {
         const RO = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
         const track = (b) => (this.allBuffers.push(b), b);
 
+        this.wgVerts32 = Math.ceil(V / 32);
+
         // Compute median surface edge length for maxVertDisp trust cap
         const edges = mesh.surfaceEdgesGlobal;
         const rest = mesh.restPositions;
@@ -118,31 +125,39 @@ export class DualEngineSolver extends NedoSolver {
         for (let e = 0; e < elens.length; e++) {
             const a = edges[e * 2] * 3;
             const b = edges[e * 2 + 1] * 3;
-            const dx = rest[b] - rest[a];
-            const dy = rest[b + 1] - rest[a + 1];
-            const dz = rest[b + 2] - rest[a + 2];
-            elens[e] = Math.hypot(dx, dy, dz);
+            elens[e] = Math.hypot(rest[b] - rest[a], rest[b + 1] - rest[a + 1], rest[b + 2] - rest[a + 2]);
         }
         elens.sort();
         const medEdge = elens.length > 0 ? elens[elens.length >> 1] : 0.01;
         const maxVertDisp = Math.max(2.0 * medEdge, 0.02);
 
-        const lbfgsParamsAB = new ArrayBuffer(32);
-        new Uint32Array(lbfgsParamsAB)[0] = this.wgVerts64;
-        const lf = new Float32Array(lbfgsParamsAB);
-        lf[1] = 0.85; // alpha0
-        lf[2] = 2.0;  // clearThresh
-        lf[3] = 8.0;  // gammaMax
-        lf[4] = maxVertDisp;
+        // Pre-allocate 7 tiny LbfgsParams uniform buffers (maxSlots = 0..6) so reduce
+        // loops only over possible history slots with zero per-iteration writeBuffer calls!
+        this.cbParamsBufs = [];
+        for (let ms = 0; ms <= 6; ms++) {
+            const ab = new ArrayBuffer(32);
+            const u32 = new Uint32Array(ab);
+            const f32 = new Float32Array(ab);
+            u32[0] = this.wgVerts64;
+            f32[1] = 0.85; // alpha0
+            f32[2] = 2.0;  // clearThresh
+            f32[3] = 8.0;  // gammaMax
+            f32[4] = maxVertDisp;
+            u32[5] = ms;   // maxSlots (statically uniform bound!)
+            this.cbParamsBufs.push(
+                track(makeBuf(device, 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, `cbParams_${ms}`, ab))
+            );
+        }
+        this.cbParamsBuf = this.cbParamsBufs[6];
 
-        this.cbParamsBuf = track(
-            makeBuf(device, 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, "cbParams", lbfgsParamsAB)
-        );
         this.cbStateBuf = track(makeBuf(device, 128 * 4, RW, "cbState"));
         this.cbVecsBuf = track(makeBuf(device, 14 * V * 12, RW, "cbVecs"));
         this.cbPartialsBuf = track(makeBuf(device, this.wgVerts64 * 64 * 4, RW, "cbPartials"));
         this.cbHdiagBuf = track(makeBuf(device, V * 24, RW, "cbHdiag"));
-        this.cbCornerVolBuf = track(makeBuf(device, Math.max(1, T) * 48, RW, "cbCornerVolVec"));
+        // Interleaved [gx, gy, gz, vx, vy, vz] per tet corner (6 floats * 4 corners * T)
+        this.cbCornerGHBuf = track(makeBuf(device, Math.max(1, T) * 96, RW, "cbCornerGH"));
+        // Lock-free contact contribution nodes carrying both grad + Sym3 Hessian (40 bytes/node)
+        this.cbContribsBuf = track(makeBuf(device, MAX_CONTRIBS * 40, GPUBufferUsage.STORAGE, "cbContribs"));
         this.cbRestMassHData = new Float32Array(V * 5);
         this.cbRestMassHBuf = track(makeBuf(device, V * 20, RO, "cbRestMassH"));
         this._cbLastMu = -1;
@@ -153,27 +168,17 @@ export class DualEngineSolver extends NedoSolver {
                 entries: entries.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
             });
 
-        this.bgCbReset = mkBG(cbPipes.pResetStep, [[0, this.cbStateBuf]]);
-        this.bgCbTetHdiag = mkBG(cbPipes.pTetHdiag, [
+        // Fused Gradient + 3x3 Hessian bind groups
+        this.bgCbTetGH = mkBG(cbPipes.pTetGradHdiag, [
             [0, this.uniformBuf],
-            [1, this.candidateBuf],
-            [2, this.elementIndicesBuf],
-            [3, this.inverseRestBuf],
-            [4, this.elementWeightsBuf],
-            [5, this.cbCornerVolBuf],
+            [1, this.scalarsBuf],
+            [2, this.candidateBuf],
+            [3, this.elementIndicesBuf],
+            [4, this.inverseRestBuf],
+            [5, this.elementWeightsBuf],
+            [6, this.cbCornerGHBuf],
         ]);
-        this.bgCbGatherHdiag = mkBG(cbPipes.pGatherHdiag, [
-            [0, this.uniformBuf],
-            [1, this.candidateBuf],
-            [2, this.posBuf],
-            [3, this.bodyContactBuf],
-            [4, this.cbRestMassHBuf],
-            [5, this.elementRowPtrBuf],
-            [6, this.elementCornersBuf],
-            [7, this.cbCornerVolBuf],
-            [8, this.cbHdiagBuf],
-        ]);
-        this.bgCbContactVT = mkBG(cbPipes.pContactHdiagVT, [
+        this.bgCbContactVTGH = mkBG(cbPipes.pContactVTGradHdiag, [
             [0, this.uniformBuf],
             [1, this.scalarsBuf],
             [2, this.candidateBuf],
@@ -181,9 +186,10 @@ export class DualEngineSolver extends NedoSolver {
             [4, this.facesGlobalBuf],
             [5, this.vtVBuf],
             [6, this.vtFBuf],
-            [7, this.cbHdiagBuf],
+            [7, this.contactHeadsBuf],
+            [8, this.cbContribsBuf],
         ]);
-        this.bgCbContactEE = mkBG(cbPipes.pContactHdiagEE, [
+        this.bgCbContactEEGH = mkBG(cbPipes.pContactEEGradHdiag, [
             [0, this.uniformBuf],
             [1, this.scalarsBuf],
             [2, this.candidateBuf],
@@ -191,17 +197,56 @@ export class DualEngineSolver extends NedoSolver {
             [4, this.edgesGlobalBuf],
             [5, this.ee0Buf],
             [6, this.ee1Buf],
+            [7, this.contactHeadsBuf],
+            [8, this.cbContribsBuf],
+        ]);
+        this.bgCbGatherGH = mkBG(cbPipes.pGatherGradHdiag, [
+            [0, this.uniformBuf],
+            [1, this.cbCornerGHBuf],
+            [2, this.elementRowPtrBuf],
+            [3, this.elementCornersBuf],
+            [4, this.contactHeadsBuf],
+            [5, this.cbContribsBuf],
+            [6, this.gradBuf],
             [7, this.cbHdiagBuf],
         ]);
-        this.bgCbReduce = mkBG(cbPipes.pReduce, [
+        this.bgCbVertexEnergyH = mkBG(cbPipes.pVertexEnergyHdiag, [
             [0, this.uniformBuf],
             [1, this.candidateBuf],
-            [2, this.gradBuf],
-            [3, this.cbHdiagBuf],
-            [4, this.cbVecsBuf],
-            [5, this.cbStateBuf],
-            [6, this.cbPartialsBuf],
+            [2, this.inertialBuf],
+            [3, this.posBuf],
+            [4, this.cbRestMassHBuf],
+            [5, this.bodyContactBuf],
+            [6, this.gradBuf],
+            [7, this.cbHdiagBuf],
+            [8, this.rmsPartialBuf],
         ]);
+
+        // L-BFGS bind groups
+        this.bgCbApplyIter0 = mkBG(cbPipes.pApplyIter0, [
+            [0, this.uniformBuf],
+            [1, this.cbParamsBuf],
+            [2, this.scalarsBuf],
+            [3, this.candidateBuf],
+            [4, this.gradBuf],
+            [5, this.cbHdiagBuf],
+            [6, this.cbVecsBuf],
+            [7, this.cbStateBuf],
+            [8, this.displacementBuf],
+            [9, this.fractionsBuf],
+        ]);
+        this.bgCbReduceSlots = this.cbParamsBufs.map((pBuf) =>
+            mkBG(cbPipes.pReduce, [
+                [0, this.uniformBuf],
+                [1, pBuf],
+                [2, this.candidateBuf],
+                [3, this.gradBuf],
+                [4, this.cbHdiagBuf],
+                [5, this.cbVecsBuf],
+                [6, this.cbStateBuf],
+                [7, this.cbPartialsBuf],
+            ])
+        );
         this.bgCbFinishSolve = mkBG(cbPipes.pFinishSolve, [
             [0, this.cbParamsBuf],
             [1, this.cbPartialsBuf],
@@ -282,13 +327,33 @@ export class DualEngineSolver extends NedoSolver {
         globalThis.__FAST_CLOTH_DEFAULT_ENGINE = mode;
     }
 
-    encodePrepareStep(pass) {
+    encodeGradient(pass) {
         if (this.engine === "cblbfgs" && this.cbPipes) {
-            pass.setPipeline(this.cbPipes.pResetStep);
-            pass.setBindGroup(0, this.bgCbReset);
-            pass.dispatchWorkgroups(1);
+            const cb = this.cbPipes;
+            const ind = this.indirectBuf;
+            // Fused 5-kernel Gradient + exact 3x3 Block-Diagonal Hessian (zero float CAS!)
+            pass.setPipeline(cb.pTetGradHdiag);
+            pass.setBindGroup(0, this.bgCbTetGH);
+            pass.dispatchWorkgroups(this.wgTets64);
+
+            pass.setPipeline(cb.pContactVTGradHdiag);
+            pass.setBindGroup(0, this.bgCbContactVTGH);
+            pass.dispatchWorkgroupsIndirect(ind, 0);
+
+            pass.setPipeline(cb.pContactEEGradHdiag);
+            pass.setBindGroup(0, this.bgCbContactEEGH);
+            pass.dispatchWorkgroupsIndirect(ind, 16);
+
+            pass.setPipeline(cb.pGatherGradHdiag);
+            pass.setBindGroup(0, this.bgCbGatherGH);
+            pass.dispatchWorkgroups(this.wgVerts32);
+
+            pass.setPipeline(cb.pVertexEnergyHdiag);
+            pass.setBindGroup(0, this.bgCbVertexEnergyH);
+            pass.dispatchWorkgroups(this.wgVerts64);
+        } else {
+            super.encodeGradient(pass);
         }
-        super.encodePrepareStep(pass);
     }
 
     encodeOneCblbfgsIteration(pass) {
@@ -296,37 +361,27 @@ export class DualEngineSolver extends NedoSolver {
         const np = this.pipelines;
         const ind = this.indirectBuf;
 
-        // 1. Assemble exact 3x3 block-diagonal SPD Hessian (tet volumetric + vertex + sparse self-contact)
-        pass.setPipeline(cb.pTetHdiag);
-        pass.setBindGroup(0, this.bgCbTetHdiag);
-        pass.dispatchWorkgroups(this.wgTets64);
+        // 1. Compact L-BFGS (M = 6): iter-0 specialized fast path skips reduce + 6x6 solve!
+        if (this.iterIndex === 0) {
+            pass.setPipeline(cb.pApplyIter0);
+            pass.setBindGroup(0, this.bgCbApplyIter0);
+            pass.dispatchWorkgroups(this.wgVerts64);
+        } else {
+            const maxSlots = Math.min(this.iterIndex - 1, 6);
+            pass.setPipeline(cb.pReduce);
+            pass.setBindGroup(0, this.bgCbReduceSlots[maxSlots]);
+            pass.dispatchWorkgroups(this.wgVerts64);
 
-        pass.setPipeline(cb.pGatherHdiag);
-        pass.setBindGroup(0, this.bgCbGatherHdiag);
-        pass.dispatchWorkgroups(this.wgVerts64);
+            pass.setPipeline(cb.pFinishSolve);
+            pass.setBindGroup(0, this.bgCbFinishSolve);
+            pass.dispatchWorkgroups(1);
 
-        pass.setPipeline(cb.pContactHdiagVT);
-        pass.setBindGroup(0, this.bgCbContactVT);
-        pass.dispatchWorkgroupsIndirect(ind, 0);
+            pass.setPipeline(cb.pApplyDatInit);
+            pass.setBindGroup(0, this.bgCbApply);
+            pass.dispatchWorkgroups(this.wgVerts64);
+        }
 
-        pass.setPipeline(cb.pContactHdiagEE);
-        pass.setBindGroup(0, this.bgCbContactEE);
-        pass.dispatchWorkgroupsIndirect(ind, 16);
-
-        // 2. Compact L-BFGS (M = 6): reduce -> 6x6 solve -> apply + DAT init
-        pass.setPipeline(cb.pReduce);
-        pass.setBindGroup(0, this.bgCbReduce);
-        pass.dispatchWorkgroups(this.wgVerts64);
-
-        pass.setPipeline(cb.pFinishSolve);
-        pass.setBindGroup(0, this.bgCbFinishSolve);
-        pass.dispatchWorkgroups(1);
-
-        pass.setPipeline(cb.pApplyDatInit);
-        pass.setBindGroup(0, this.bgCbApply);
-        pass.dispatchWorkgroups(this.wgVerts64);
-
-        // 3. Exact shared NeDO DAT truncation & commit
+        // 2. Exact shared NeDO DAT truncation & commit
         pass.setPipeline(np.pDatTruncVT);
         pass.setBindGroup(0, this.bgDatPlanarVTFromCand);
         pass.dispatchWorkgroupsIndirect(ind, 0);
