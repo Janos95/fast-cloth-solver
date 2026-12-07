@@ -3,13 +3,13 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>fast-cloth-solver × NeDO — Live WebGPU Simulation</title>
+    <title>fast-cloth-solver × NeDO — WebGPU Demo</title>
     <link rel="stylesheet" href="./vendor/nedo_base.css">
     <link rel="stylesheet" href="./vendor/nedo_demo.css">
     <style>
         body {
             margin: 0;
-            padding: 1.5rem 1.25rem 3rem;
+            padding: 1.25rem 1.25rem 2.5rem;
             background: var(--bg, #f8fafc);
             color: var(--fg, #0f172a);
         }
@@ -21,79 +21,88 @@
             display: flex;
             align-items: center;
             justify-content: space-between;
-            gap: 1rem;
+            gap: 0.75rem;
             flex-wrap: wrap;
-            padding: 0.9rem 1.15rem;
-            margin-bottom: 1.25rem;
-            border-radius: 14px;
+            padding: 0.65rem 0.9rem;
+            margin-bottom: 1rem;
+            border-radius: 12px;
             background: var(--surface, #ffffff);
             border: 1px solid var(--border, rgba(148, 163, 184, 0.28));
         }
         .solver-hero-left {
             display: flex;
             align-items: center;
-            gap: 0.9rem;
+            gap: 0.75rem;
             flex-wrap: wrap;
         }
-        .solver-hero-label {
-            font-size: 0.78rem;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: 0.06em;
-            color: var(--muted, #64748b);
+        .solver-hero-right {
+            display: flex;
+            align-items: center;
+            gap: 0.65rem;
         }
         .engine-switch {
             display: inline-flex;
-            padding: 4px;
-            border-radius: 11px;
+            padding: 3px;
+            border-radius: 10px;
             background: rgba(148, 163, 184, 0.16);
             border: 1px solid var(--border, rgba(148, 163, 184, 0.28));
-            gap: 4px;
+            gap: 3px;
         }
         .engine-switch-btn {
             appearance: none;
             border: 0;
             cursor: pointer;
-            padding: 0.55rem 1.05rem;
-            border-radius: 8px;
+            padding: 0.45rem 0.9rem;
+            border-radius: 7px;
             background: transparent;
             color: var(--muted, #475569);
             font: inherit;
-            font-size: 0.92rem;
+            font-size: 0.88rem;
             font-weight: 650;
-            display: inline-flex;
-            align-items: center;
-            gap: 0.45rem;
-            transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+            transition: background 140ms ease, color 140ms ease;
         }
         .engine-switch-btn:hover {
             color: var(--fg, #0f172a);
         }
-        .engine-switch-btn .sub {
-            font-size: 0.76rem;
-            font-weight: 500;
-            opacity: 0.78;
-        }
         .engine-switch-btn[data-engine-btn="cblbfgs"].is-active {
             background: #059669;
             color: #ffffff;
-            box-shadow: 0 2px 10px rgba(5, 150, 105, 0.35);
         }
         .engine-switch-btn[data-engine-btn="nedo"].is-active {
             background: #4f46e5;
             color: #ffffff;
-            box-shadow: 0 2px 10px rgba(79, 70, 229, 0.35);
+        }
+        .live-fps-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            padding: 0.42rem 0.75rem;
+            border-radius: 8px;
+            font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+            font-variant-numeric: tabular-nums;
+            font-size: 0.84rem;
+            font-weight: 700;
+            background: rgba(148, 163, 184, 0.14);
+            border: 1px solid var(--border, rgba(148, 163, 184, 0.28));
+            color: var(--fg, #0f172a);
+            min-width: 5.5rem;
+            justify-content: center;
+        }
+        .live-fps-pill .fps-sub {
+            font-weight: 500;
+            font-size: 0.76rem;
+            opacity: 0.7;
         }
         .bench-hero-btn {
             appearance: none;
             cursor: pointer;
-            padding: 0.55rem 1rem;
-            border-radius: 9px;
+            padding: 0.46rem 0.9rem;
+            border-radius: 8px;
             border: 1px solid rgba(5, 150, 105, 0.45);
             background: rgba(16, 185, 129, 0.1);
             color: #047857;
             font: inherit;
-            font-size: 0.86rem;
+            font-size: 0.84rem;
             font-weight: 650;
             transition: background 140ms ease, opacity 140ms ease;
         }
@@ -104,23 +113,13 @@
             opacity: 0.45;
             cursor: not-allowed;
         }
-        @media (prefers-color-scheme: dark) {
-            .solver-hero {
-                background: rgba(30, 41, 59, 0.72);
-            }
-            .bench-hero-btn {
-                color: #6ee7b7;
-                background: rgba(16, 185, 129, 0.14);
-            }
-        }
         .engine-badge {
             display: inline-flex;
             align-items: center;
             font-weight: 700;
-            padding: 0.08rem 0.5rem;
+            padding: 0.08rem 0.48rem;
             border-radius: 999px;
             font-size: 0.74rem;
-            letter-spacing: 0.01em;
             background: rgba(5, 150, 105, 0.16);
             color: #047857;
         }
@@ -128,65 +127,56 @@
             background: rgba(79, 70, 229, 0.16);
             color: #4338ca;
         }
-        @media (prefers-color-scheme: dark) {
-            .engine-badge {
-                background: rgba(16, 185, 129, 0.25);
-                color: #6ee7b7;
-            }
-            .engine-badge[data-engine="nedo"] {
-                background: rgba(99, 102, 241, 0.3);
-                color: #c7d2fe;
-            }
+        .hud-fps {
+            font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+            font-variant-numeric: tabular-nums;
+            font-weight: 700;
+            color: var(--text-strong, #0f172a);
         }
         .bench-panel {
-            margin-bottom: 1.25rem;
-            padding: 0.95rem 1.15rem 1.05rem;
+            margin-bottom: 1rem;
+            padding: 0.85rem 1rem;
             border-radius: 12px;
             border: 1px solid var(--border, rgba(148, 163, 184, 0.28));
             background: var(--surface, #ffffff);
-            font-size: 0.86rem;
+            font-size: 0.84rem;
         }
         .bench-panel[hidden] {
             display: none;
-        }
-        @media (prefers-color-scheme: dark) {
-            .bench-panel {
-                background: rgba(30, 41, 59, 0.65);
-            }
         }
         .bench-head {
             display: flex;
             align-items: center;
             justify-content: space-between;
             gap: 0.75rem;
-            margin-bottom: 0.65rem;
+            margin-bottom: 0.55rem;
             flex-wrap: wrap;
         }
         .bench-title {
             font-weight: 650;
-            font-size: 0.88rem;
+            font-size: 0.86rem;
         }
         .bench-status {
             color: var(--muted, #64748b);
-            font-size: 0.82rem;
+            font-size: 0.8rem;
             font-variant-numeric: tabular-nums;
         }
         .bench-table {
             width: 100%;
             border-collapse: collapse;
             font-variant-numeric: tabular-nums;
-            font-size: 0.83rem;
+            font-size: 0.82rem;
         }
         .bench-table th,
         .bench-table td {
             text-align: left;
-            padding: 0.42rem 0.6rem;
+            padding: 0.38rem 0.55rem;
             border-bottom: 1px solid var(--border, rgba(148, 163, 184, 0.2));
         }
         .bench-table th {
             font-weight: 600;
             color: var(--muted, #64748b);
-            font-size: 0.75rem;
+            font-size: 0.72rem;
             text-transform: uppercase;
             letter-spacing: 0.04em;
         }
@@ -196,7 +186,11 @@
         }
         .bench-win {
             font-weight: 700;
-            color: #059669;
+            color: #10b981;
+        }
+        /* Declutter: keep diagnostic nodes in DOM for nedo_runtime.js but hide verbose footer */
+        .sim-stats[data-astro-cid-urmuwcyw] {
+            display: none !important;
         }
         .wide-section {
             margin-top: 0 !important;
@@ -210,41 +204,114 @@
             background: rgba(245, 158, 11, 0.1);
             font-size: 0.9rem;
         }
+
+        /* High-contrast active states in Dark Mode */
+        @media (prefers-color-scheme: dark) {
+            .solver-hero,
+            .bench-panel {
+                background: rgba(30, 41, 59, 0.72);
+                border-color: rgba(148, 163, 184, 0.22);
+            }
+            .engine-switch {
+                background: rgba(15, 23, 42, 0.75);
+                border-color: rgba(148, 163, 184, 0.24);
+            }
+            .engine-switch-btn {
+                color: #94a3b8;
+            }
+            .engine-switch-btn:hover {
+                color: #f8fafc;
+            }
+            .live-fps-pill {
+                background: rgba(15, 23, 42, 0.75);
+                border-color: rgba(148, 163, 184, 0.24);
+                color: #f1f5f9;
+            }
+            .bench-hero-btn {
+                color: #6ee7b7;
+                background: rgba(16, 185, 129, 0.14);
+                border-color: rgba(52, 211, 153, 0.45);
+            }
+            .engine-badge {
+                background: rgba(16, 185, 129, 0.25);
+                color: #6ee7b7;
+            }
+            .engine-badge[data-engine="nedo"] {
+                background: rgba(99, 102, 241, 0.32);
+                color: #c7d2fe;
+            }
+            .hud-fps {
+                color: #f8fafc;
+            }
+            /* Fix invisible active segmented controls (Iterations, Damping, Mesh, Stiffness) */
+            .segmented[data-astro-cid-urmuwcyw] {
+                background: rgba(15, 23, 42, 0.78) !important;
+                border: 1px solid rgba(148, 163, 184, 0.25) !important;
+            }
+            .seg-btn[data-astro-cid-urmuwcyw] {
+                color: #94a3b8 !important;
+            }
+            .seg-btn[data-astro-cid-urmuwcyw]:hover:not(.is-active) {
+                color: #e2e8f0 !important;
+            }
+            .seg-btn[data-astro-cid-urmuwcyw].is-active {
+                background: #f1f5f9 !important;
+                color: #0f172a !important;
+                font-weight: 700 !important;
+                box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45) !important;
+            }
+            /* Fix HUD Orbit/Pull active pill contrast */
+            .hud-seg-btn[data-astro-cid-urmuwcyw] {
+                color: #cbd5e1 !important;
+            }
+            .hud-seg-btn[data-astro-cid-urmuwcyw].is-active {
+                background: #f1f5f9 !important;
+                color: #0f172a !important;
+                font-weight: 700 !important;
+            }
+            /* Make active scene tab unmistakable */
+            .scene-tabs[data-astro-cid-pxoag6xz] [role="tab"] {
+                color: #94a3b8 !important;
+            }
+            .scene-tabs[data-astro-cid-pxoag6xz] [role="tab"][aria-selected="true"] {
+                color: #f8fafc !important;
+                font-weight: 700 !important;
+            }
+            .scene-tabs[data-astro-cid-pxoag6xz] [role="tab"][aria-selected="true"]::after {
+                border-bottom: 2px solid #10b981 !important;
+            }
+        }
     </style>
 </head>
 <body>
 <main class="page-wrap">
     <div class="solver-hero" role="region" aria-label="Simulation solver engine">
         <div class="solver-hero-left">
-            <span class="solver-hero-label">Solver Engine</span>
             <div class="engine-switch" role="group" aria-label="Swap simulation engine">
-                <button type="button" class="engine-switch-btn is-active" data-engine-btn="cblbfgs" aria-pressed="true">
-                    <span>CB-LBFGS (Ours)</span>
-                    <span class="sub">Analytical · 0 params</span>
-                </button>
-                <button type="button" class="engine-switch-btn" data-engine-btn="nedo" aria-pressed="false">
-                    <span>NeDO (GNN)</span>
-                    <span class="sub">114K params · 9D GNN</span>
-                </button>
+                <button type="button" class="engine-switch-btn is-active" data-engine-btn="cblbfgs" aria-pressed="true">CB-LBFGS (Ours)</button>
+                <button type="button" class="engine-switch-btn" data-engine-btn="nedo" aria-pressed="false">NeDO (GNN)</button>
             </div>
         </div>
-        <button type="button" class="bench-hero-btn" id="btn-bench" disabled>Benchmark Both</button>
+        <div class="solver-hero-right">
+            <div class="live-fps-pill" id="live-fps-pill" title="Estimated solver throughput (10 substeps / render frame)">
+                <span id="live-fps-val">— FPS</span>
+            </div>
+            <button type="button" class="bench-hero-btn" id="btn-bench" disabled>Benchmark Both</button>
+        </div>
     </div>
 
     <section class="bench-panel" id="bench-panel" hidden aria-live="polite">
         <div class="bench-head">
-            <span class="bench-title" id="bench-title">Head-to-Head GPU Compute Benchmark</span>
+            <span class="bench-title" id="bench-title">GPU Compute Benchmark</span>
             <span class="bench-status" id="bench-status">Running…</span>
         </div>
         <table class="bench-table" id="bench-table" hidden>
             <thead>
                 <tr>
                     <th>Engine</th>
-                    <th class="num">Render FPS</th>
-                    <th class="num">ms / substep</th>
+                    <th class="num">FPS</th>
+                    <th class="num">ms / sub</th>
                     <th class="num">Grad RMS</th>
-                    <th class="num">Peak Speed</th>
-                    <th class="num">VT / EE</th>
                     <th class="num">Speedup</th>
                 </tr>
             </thead>
@@ -253,17 +320,16 @@
     </section>
 
     <div id="setup-warn" class="setup-warn" hidden>
-        <strong>Assets missing:</strong> Run <code>./web/fetch_nedo_assets.sh</code> inside
-        <code>fast-cloth-solver/</code> first, then serve <code>fast-cloth-solver/web/</code> over
-        <code>http://localhost</code>.
+        <strong>Assets missing:</strong> Run <code>./web/fetch_nedo_assets.sh</code> first, then serve <code>web/</code> over HTTP.
     </div>
 
-    <section class="wide-section" aria-labelledby="simulation-heading" data-simulation-examples data-astro-cid-pxoag6xz><div class="scene-tabs" role="tablist" aria-label="Simulation example" data-astro-cid-pxoag6xz><button type="button" id="manipulation" role="tab" aria-selected="true" tabindex="0" data-astro-cid-pxoag6xz>Manipulation</button><button type="button" id="layered-cloth" role="tab" aria-selected="false" tabindex="-1" data-astro-cid-pxoag6xz>Cloth Sphere</button><button type="button" id="squishy-ball" data-legacy-ids="squishy-ball-heading" role="tab" aria-selected="false" tabindex="-1" data-astro-cid-pxoag6xz>Squishy Ball</button></div><div role="tabpanel" aria-labelledby="manipulation" data-astro-cid-pxoag6xz><figure class="sim-figure" data-astro-cid-urmuwcyw><div class="sim-card" data-nedo-demo="manipulation" data-mesh-url="./vendor/manipulation_3k.nedo" data-mesh-default="3k" data-weights-url="./vendor/weights_9d.nedo" data-half-weights-url="./vendor/weights_9d_f16.nedo" data-astro-cid-urmuwcyw><div class="sim-stage" data-astro-cid-urmuwcyw><canvas class="sim-canvas" data-role="canvas" data-cursor="pull" aria-label="Interactive T-shirt folding simulation on a tabletop using NeDO" data-astro-cid-urmuwcyw></canvas><div class="hud-bar" data-astro-cid-urmuwcyw><div class="hud-pill hud-telemetry" aria-live="polite" data-astro-cid-urmuwcyw><span class="hud-dot" data-role="hud-dot" data-state="loading" aria-hidden="true" data-astro-cid-urmuwcyw></span><span class="engine-badge" data-role="hud-engine-badge" data-engine="cblbfgs">CB-LBFGS</span><span class="hud-sep" aria-hidden="true" data-astro-cid-urmuwcyw>·</span><span class="hud-time" data-role="hud-time" data-astro-cid-urmuwcyw>t = 0.00 s</span><span class="hud-sep" aria-hidden="true" data-astro-cid-urmuwcyw>·</span><span class="hud-perf" data-role="hud-perf" data-astro-cid-urmuwcyw>WebGPU</span></div><div class="hud-actions" data-astro-cid-urmuwcyw><div class="hud-segmented" role="group" aria-label="Interaction mode" data-astro-cid-urmuwcyw><button type="button" class="hud-seg-btn" data-mode="orbit" aria-pressed="false" title="Drag to orbit camera (or right-click drag anytime)" data-astro-cid-urmuwcyw>Orbit</button><button type="button" class="hud-seg-btn is-active" data-mode="pull" aria-pressed="true" title="Drag the T-shirt to lift and fold; drag empty space or right-click to orbit" data-astro-cid-urmuwcyw>Pull</button></div><div class="hud-icon-group" role="group" aria-label="Camera view" data-astro-cid-urmuwcyw><button type="button" class="hud-icon-btn" data-action="zoom-out" aria-label="Zoom out" title="Zoom out" data-astro-cid-urmuwcyw>−</button><button type="button" class="hud-icon-btn" data-action="zoom-in" aria-label="Zoom in" title="Zoom in" data-astro-cid-urmuwcyw>+</button><button type="button" class="hud-icon-btn hud-icon-reset" data-action="reset-view" aria-label="Reset camera view" title="Reset view (or double-click canvas)" data-astro-cid-urmuwcyw>Reset view</button></div><div class="hud-icon-group" data-astro-cid-urmuwcyw><button type="button" class="hud-icon-btn hud-icon-reset" data-action="fullscreen" title="Toggle full screen (the address bar link reopens it)" data-astro-cid-urmuwcyw><span class="fs-enter" data-astro-cid-urmuwcyw>Full screen</span><span class="fs-exit" data-astro-cid-urmuwcyw>Exit full screen</span></button></div></div></div><div class="sim-overlay" data-role="overlay" data-astro-cid-urmuwcyw><div class="overlay-inner" data-astro-cid-urmuwcyw><span class="spinner" aria-hidden="true" data-astro-cid-urmuwcyw></span><span data-role="overlay-text" data-astro-cid-urmuwcyw>Initializing WebGPU…</span></div></div><div class="sim-fallback" data-role="fallback" hidden data-astro-cid-urmuwcyw><p class="fallback-title" data-astro-cid-urmuwcyw>WebGPU Required</p><p class="fallback-body" data-role="fallback-reason" data-astro-cid-urmuwcyw>This live simulation runs directly on your GPU via WebGPU.</p></div></div><div class="sim-controls" data-astro-cid-urmuwcyw><div class="ctrl-group ctrl-playback" data-astro-cid-urmuwcyw><button type="button" class="ctrl-btn ctrl-btn--primary" data-action="toggle-play" aria-pressed="true" disabled data-astro-cid-urmuwcyw>Pause</button><button type="button" class="ctrl-btn" data-action="step" disabled data-astro-cid-urmuwcyw>Step</button><button type="button" class="ctrl-btn" data-action="reset" disabled data-astro-cid-urmuwcyw>Reset Shirt</button></div><div class="ctrl-params" data-astro-cid-urmuwcyw><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Iterations</span><div class="segmented" role="group" aria-label="NeDO iterations per timestep" data-astro-cid-urmuwcyw><button type="button" class="seg-btn is-active" data-iters="5" aria-pressed="true" data-astro-cid-urmuwcyw>5</button><button type="button" class="seg-btn" data-iters="10" aria-pressed="false" data-astro-cid-urmuwcyw>10</button><button type="button" class="seg-btn" data-iters="20" aria-pressed="false" data-astro-cid-urmuwcyw>20</button><button type="button" class="seg-btn" data-iters="30" aria-pressed="false" data-astro-cid-urmuwcyw>30</button></div></div><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Damping</span><div class="segmented" role="group" aria-label="Simulation damping" data-astro-cid-urmuwcyw><button type="button" class="seg-btn" data-damping="off" aria-pressed="false" data-astro-cid-urmuwcyw>Off</button><button type="button" class="seg-btn" data-damping="minimal" aria-pressed="false" data-astro-cid-urmuwcyw>Min</button><button type="button" class="seg-btn is-active" data-damping="low" aria-pressed="true" data-astro-cid-urmuwcyw>Low</button><button type="button" class="seg-btn" data-damping="medium" aria-pressed="false" data-astro-cid-urmuwcyw>Med</button><button type="button" class="seg-btn" data-damping="high" aria-pressed="false" data-astro-cid-urmuwcyw>High</button></div></div><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Mesh</span><div class="segmented" role="group" aria-label="T-shirt mesh resolution" data-astro-cid-urmuwcyw><button type="button" class="seg-btn" data-mesh-res="2k" data-mesh-url="./vendor/manipulation_2k.nedo" aria-pressed="false" data-astro-cid-urmuwcyw>2K</button><button type="button" class="seg-btn is-active" data-mesh-res="3k" data-mesh-url="./vendor/manipulation_3k.nedo" aria-pressed="true" data-astro-cid-urmuwcyw>3K</button><button type="button" class="seg-btn" data-mesh-res="4k" data-mesh-url="./vendor/manipulation_4k.nedo" aria-pressed="false" data-astro-cid-urmuwcyw>4K</button></div></div></div></div><dl class="sim-stats" aria-label="Simulation diagnostics" data-astro-cid-urmuwcyw><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Mesh</dt><dd data-role="stat-mesh" data-astro-cid-urmuwcyw>3,000 verts · 5,887 tris</dd></div><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Solver</dt><dd data-role="stat-solver" data-astro-cid-urmuwcyw>CB-LBFGS · M=6 · 0 params</dd></div><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Self-contact</dt><dd data-role="stat-contacts" data-astro-cid-urmuwcyw>VT 0 · EE 0</dd></div><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Grad RMS</dt><dd data-role="stat-residual" data-astro-cid-urmuwcyw>—</dd></div><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Peak speed</dt><dd data-role="stat-motion" data-astro-cid-urmuwcyw>0.00 m/s</dd></div><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Device</dt><dd data-role="stat-gpu" data-astro-cid-urmuwcyw>WebGPU</dd></div></dl></div></figure></div><div role="tabpanel" aria-labelledby="layered-cloth" hidden data-astro-cid-pxoag6xz><figure class="sim-figure" data-astro-cid-urmuwcyw><div class="sim-card" data-nedo-demo="cloth" data-weights-url="./vendor/weights_9d.nedo" data-half-weights-url="./vendor/weights_9d_f16.nedo" data-astro-cid-urmuwcyw><div class="sim-stage" data-astro-cid-urmuwcyw><canvas class="sim-canvas" data-role="canvas" data-cursor="orbit" aria-label="Three square cloth layers falling onto a sphere that then turns once" data-astro-cid-urmuwcyw></canvas><div class="hud-bar" data-astro-cid-urmuwcyw><div class="hud-pill hud-telemetry" aria-live="polite" data-astro-cid-urmuwcyw><span class="hud-dot" data-role="hud-dot" data-state="loading" aria-hidden="true" data-astro-cid-urmuwcyw></span><span class="engine-badge" data-role="hud-engine-badge" data-engine="cblbfgs">CB-LBFGS</span><span class="hud-sep" aria-hidden="true" data-astro-cid-urmuwcyw>·</span><span class="hud-time" data-role="hud-time" data-astro-cid-urmuwcyw>t = 0.00 s</span><span class="hud-sep" aria-hidden="true" data-astro-cid-urmuwcyw>·</span><span class="hud-perf" data-role="hud-perf" data-astro-cid-urmuwcyw>WebGPU</span></div><div class="hud-actions" data-astro-cid-urmuwcyw><div class="hud-segmented" role="group" aria-label="Interaction mode" data-astro-cid-urmuwcyw><button type="button" class="hud-seg-btn is-active" data-mode="orbit" aria-pressed="true" title="Drag to orbit camera (or right-click drag anytime)" data-astro-cid-urmuwcyw>Orbit</button><button type="button" class="hud-seg-btn" data-mode="pull" aria-pressed="false" title="Pull the mesh by dragging (or hold Shift while dragging)" data-astro-cid-urmuwcyw>Pull</button></div><div class="hud-icon-group" role="group" aria-label="Camera view" data-astro-cid-urmuwcyw><button type="button" class="hud-icon-btn" data-action="zoom-out" aria-label="Zoom out" title="Zoom out" data-astro-cid-urmuwcyw>−</button><button type="button" class="hud-icon-btn" data-action="zoom-in" aria-label="Zoom in" title="Zoom in" data-astro-cid-urmuwcyw>+</button><button type="button" class="hud-icon-btn hud-icon-reset" data-action="reset-view" aria-label="Reset camera view" title="Reset view (or double-click canvas)" data-astro-cid-urmuwcyw>Reset view</button></div><div class="hud-icon-group" data-astro-cid-urmuwcyw><button type="button" class="hud-icon-btn hud-icon-reset" data-action="fullscreen" title="Toggle full screen (the address bar link reopens it)" data-astro-cid-urmuwcyw><span class="fs-enter" data-astro-cid-urmuwcyw>Full screen</span><span class="fs-exit" data-astro-cid-urmuwcyw>Exit full screen</span></button></div></div></div><div class="sim-overlay" data-role="overlay" data-astro-cid-urmuwcyw><div class="overlay-inner" data-astro-cid-urmuwcyw><span class="spinner" aria-hidden="true" data-astro-cid-urmuwcyw></span><span data-role="overlay-text" data-astro-cid-urmuwcyw>Initializing WebGPU…</span></div></div><div class="sim-fallback" data-role="fallback" hidden data-astro-cid-urmuwcyw><p class="fallback-title" data-astro-cid-urmuwcyw>WebGPU Required</p><p class="fallback-body" data-role="fallback-reason" data-astro-cid-urmuwcyw>This live simulation runs directly on your GPU via WebGPU.</p></div></div><div class="sim-controls" data-astro-cid-urmuwcyw><div class="ctrl-group ctrl-playback" data-astro-cid-urmuwcyw><button type="button" class="ctrl-btn ctrl-btn--primary" data-action="toggle-play" aria-pressed="true" disabled data-astro-cid-urmuwcyw>Pause</button><button type="button" class="ctrl-btn" data-action="step" disabled data-astro-cid-urmuwcyw>Step</button><button type="button" class="ctrl-btn" data-action="reset" disabled data-astro-cid-urmuwcyw>Drop Again</button></div><div class="ctrl-params" data-astro-cid-urmuwcyw><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Iterations</span><div class="segmented" role="group" aria-label="NeDO iterations per timestep" data-astro-cid-urmuwcyw><button type="button" class="seg-btn is-active" data-iters="5" aria-pressed="true" data-astro-cid-urmuwcyw>5</button><button type="button" class="seg-btn" data-iters="10" aria-pressed="false" data-astro-cid-urmuwcyw>10</button><button type="button" class="seg-btn" data-iters="20" aria-pressed="false" data-astro-cid-urmuwcyw>20</button><button type="button" class="seg-btn" data-iters="30" aria-pressed="false" data-astro-cid-urmuwcyw>30</button></div></div><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Damping</span><div class="segmented" role="group" aria-label="Simulation damping" data-astro-cid-urmuwcyw><button type="button" class="seg-btn" data-damping="off" aria-pressed="false" data-astro-cid-urmuwcyw>Off</button><button type="button" class="seg-btn" data-damping="minimal" aria-pressed="false" data-astro-cid-urmuwcyw>Min</button><button type="button" class="seg-btn is-active" data-damping="low" aria-pressed="true" data-astro-cid-urmuwcyw>Low</button><button type="button" class="seg-btn" data-damping="medium" aria-pressed="false" data-astro-cid-urmuwcyw>Med</button><button type="button" class="seg-btn" data-damping="high" aria-pressed="false" data-astro-cid-urmuwcyw>High</button></div></div></div></div><dl class="sim-stats" aria-label="Simulation diagnostics" data-astro-cid-urmuwcyw><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Mesh</dt><dd data-role="stat-mesh" data-astro-cid-urmuwcyw>2,883 verts · 5,400 tris</dd></div><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Solver</dt><dd data-role="stat-solver" data-astro-cid-urmuwcyw>CB-LBFGS · M=6 · 0 params</dd></div><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Self-contact</dt><dd data-role="stat-contacts" data-astro-cid-urmuwcyw>VT 0 · EE 0</dd></div><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Grad RMS</dt><dd data-role="stat-residual" data-astro-cid-urmuwcyw>—</dd></div><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Sphere turn</dt><dd data-role="stat-motion" data-astro-cid-urmuwcyw>0° / 360°</dd></div><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Device</dt><dd data-role="stat-gpu" data-astro-cid-urmuwcyw>WebGPU</dd></div></dl></div></figure></div><div role="tabpanel" aria-labelledby="squishy-ball" hidden data-astro-cid-pxoag6xz><figure class="sim-figure" data-astro-cid-urmuwcyw><div class="sim-card" data-nedo-demo="ball" data-mesh-url="./vendor/ball_2k.nedo" data-weights-url="./vendor/weights_9d.nedo" data-half-weights-url="./vendor/weights_9d_f16.nedo" data-astro-cid-urmuwcyw><div class="sim-stage" data-astro-cid-urmuwcyw><canvas class="sim-canvas" data-role="canvas" data-cursor="orbit" aria-label="Interactive 3D WebGPU simulation of a volumetric squishy ball dropping onto the floor using NeDO" data-astro-cid-urmuwcyw></canvas><div class="hud-bar" data-astro-cid-urmuwcyw><div class="hud-pill hud-telemetry" aria-live="polite" data-astro-cid-urmuwcyw><span class="hud-dot" data-role="hud-dot" data-state="loading" aria-hidden="true" data-astro-cid-urmuwcyw></span><span class="engine-badge" data-role="hud-engine-badge" data-engine="cblbfgs">CB-LBFGS</span><span class="hud-sep" aria-hidden="true" data-astro-cid-urmuwcyw>·</span><span class="hud-time" data-role="hud-time" data-astro-cid-urmuwcyw>t = 0.00 s</span><span class="hud-sep" aria-hidden="true" data-astro-cid-urmuwcyw>·</span><span class="hud-perf" data-role="hud-perf" data-astro-cid-urmuwcyw>WebGPU</span></div><div class="hud-actions" data-astro-cid-urmuwcyw><div class="hud-segmented" role="group" aria-label="Interaction mode" data-astro-cid-urmuwcyw><button type="button" class="hud-seg-btn is-active" data-mode="orbit" aria-pressed="true" title="Drag to orbit camera (or right-click drag anytime)" data-astro-cid-urmuwcyw>Orbit</button><button type="button" class="hud-seg-btn" data-mode="pull" aria-pressed="false" title="Pull the mesh by dragging (or hold Shift while dragging)" data-astro-cid-urmuwcyw>Pull</button></div><div class="hud-icon-group" role="group" aria-label="Camera view" data-astro-cid-urmuwcyw><button type="button" class="hud-icon-btn" data-action="zoom-out" aria-label="Zoom out" title="Zoom out" data-astro-cid-urmuwcyw>−</button><button type="button" class="hud-icon-btn" data-action="zoom-in" aria-label="Zoom in" title="Zoom in" data-astro-cid-urmuwcyw>+</button><button type="button" class="hud-icon-btn hud-icon-reset" data-action="reset-view" aria-label="Reset camera view" title="Reset view (or double-click canvas)" data-astro-cid-urmuwcyw>Reset view</button></div><div class="hud-icon-group" data-astro-cid-urmuwcyw><button type="button" class="hud-icon-btn hud-icon-reset" data-action="fullscreen" title="Toggle full screen (the address bar link reopens it)" data-astro-cid-urmuwcyw><span class="fs-enter" data-astro-cid-urmuwcyw>Full screen</span><span class="fs-exit" data-astro-cid-urmuwcyw>Exit full screen</span></button></div></div></div><div class="sim-overlay" data-role="overlay" data-astro-cid-urmuwcyw><div class="overlay-inner" data-astro-cid-urmuwcyw><span class="spinner" aria-hidden="true" data-astro-cid-urmuwcyw></span><span data-role="overlay-text" data-astro-cid-urmuwcyw>Initializing WebGPU…</span></div></div><div class="sim-fallback" data-role="fallback" hidden data-astro-cid-urmuwcyw><p class="fallback-title" data-astro-cid-urmuwcyw>WebGPU Required</p><p class="fallback-body" data-role="fallback-reason" data-astro-cid-urmuwcyw>This live simulation runs directly on your GPU via WebGPU.</p></div></div><div class="sim-controls" data-astro-cid-urmuwcyw><div class="ctrl-group ctrl-playback" data-astro-cid-urmuwcyw><button type="button" class="ctrl-btn ctrl-btn--primary" data-action="toggle-play" aria-pressed="true" disabled data-astro-cid-urmuwcyw>Pause</button><button type="button" class="ctrl-btn" data-action="step" disabled data-astro-cid-urmuwcyw>Step</button><button type="button" class="ctrl-btn" data-action="reset" disabled data-astro-cid-urmuwcyw>Drop Again</button></div><div class="ctrl-params" data-astro-cid-urmuwcyw><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Iterations</span><div class="segmented" role="group" aria-label="NeDO iterations per timestep" data-astro-cid-urmuwcyw><button type="button" class="seg-btn is-active" data-iters="5" aria-pressed="true" data-astro-cid-urmuwcyw>5</button><button type="button" class="seg-btn" data-iters="10" aria-pressed="false" data-astro-cid-urmuwcyw>10</button><button type="button" class="seg-btn" data-iters="20" aria-pressed="false" data-astro-cid-urmuwcyw>20</button><button type="button" class="seg-btn" data-iters="30" aria-pressed="false" data-astro-cid-urmuwcyw>30</button></div></div><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Damping</span><div class="segmented" role="group" aria-label="Simulation damping" data-astro-cid-urmuwcyw><button type="button" class="seg-btn" data-damping="off" aria-pressed="false" data-astro-cid-urmuwcyw>Off</button><button type="button" class="seg-btn" data-damping="minimal" aria-pressed="false" data-astro-cid-urmuwcyw>Min</button><button type="button" class="seg-btn is-active" data-damping="low" aria-pressed="true" data-astro-cid-urmuwcyw>Low</button><button type="button" class="seg-btn" data-damping="medium" aria-pressed="false" data-astro-cid-urmuwcyw>Med</button><button type="button" class="seg-btn" data-damping="high" aria-pressed="false" data-astro-cid-urmuwcyw>High</button></div></div><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Stiffness (E)</span><div class="segmented" role="group" aria-label="Young's modulus" data-astro-cid-urmuwcyw><button type="button" class="seg-btn" data-young="30000" aria-pressed="false" data-astro-cid-urmuwcyw>30 kPa</button><button type="button" class="seg-btn is-active" data-young="100000" aria-pressed="true" data-astro-cid-urmuwcyw>100 kPa</button><button type="button" class="seg-btn" data-young="300000" aria-pressed="false" data-astro-cid-urmuwcyw>300 kPa</button></div></div></div></div><dl class="sim-stats" aria-label="Simulation diagnostics" data-astro-cid-urmuwcyw><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Mesh</dt><dd data-role="stat-mesh" data-astro-cid-urmuwcyw>2,068 verts · 5,863 tets</dd></div><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Solver</dt><dd data-role="stat-solver" data-astro-cid-urmuwcyw>CB-LBFGS · M=6 · 0 params</dd></div><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Self-contact</dt><dd data-role="stat-contacts" data-astro-cid-urmuwcyw>VT 0 · EE 0</dd></div><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Grad RMS</dt><dd data-role="stat-residual" data-astro-cid-urmuwcyw>—</dd></div><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Inverted tets</dt><dd data-role="stat-motion" data-astro-cid-urmuwcyw>0</dd></div><div class="stat-item" data-astro-cid-urmuwcyw><dt data-astro-cid-urmuwcyw>Device</dt><dd data-role="stat-gpu" data-astro-cid-urmuwcyw>WebGPU</dd></div></dl></div></figure></div></section>
+    <section class="wide-section" aria-labelledby="simulation-heading" data-simulation-examples data-astro-cid-pxoag6xz><div class="scene-tabs" role="tablist" aria-label="Simulation example" data-astro-cid-pxoag6xz><button type="button" id="manipulation" role="tab" aria-selected="true" tabindex="0" data-astro-cid-pxoag6xz>Manipulation</button><button type="button" id="layered-cloth" role="tab" aria-selected="false" tabindex="-1" data-astro-cid-pxoag6xz>Cloth Sphere</button><button type="button" id="squishy-ball" data-legacy-ids="squishy-ball-heading" role="tab" aria-selected="false" tabindex="-1" data-astro-cid-pxoag6xz>Squishy Ball</button></div><div role="tabpanel" aria-labelledby="manipulation" data-astro-cid-pxoag6xz><figure class="sim-figure" data-astro-cid-urmuwcyw><div class="sim-card" data-nedo-demo="manipulation" data-mesh-url="./vendor/manipulation_3k.nedo" data-mesh-default="3k" data-weights-url="./vendor/weights_9d.nedo" data-half-weights-url="./vendor/weights_9d_f16.nedo" data-astro-cid-urmuwcyw><div class="sim-stage" data-astro-cid-urmuwcyw><canvas class="sim-canvas" data-role="canvas" data-cursor="pull" aria-label="Interactive T-shirt folding simulation" data-astro-cid-urmuwcyw></canvas><div class="hud-bar" data-astro-cid-urmuwcyw><div class="hud-pill hud-telemetry" aria-live="polite" data-astro-cid-urmuwcyw><span class="hud-dot" data-role="hud-dot" data-state="loading" aria-hidden="true" data-astro-cid-urmuwcyw></span><span class="engine-badge" data-role="hud-engine-badge" data-engine="cblbfgs">CB-LBFGS</span><span class="hud-sep" aria-hidden="true" data-astro-cid-urmuwcyw>·</span><span class="hud-fps" data-role="hud-fps">— FPS</span><span class="hud-sep" aria-hidden="true" data-astro-cid-urmuwcyw>·</span><span class="hud-perf" data-role="hud-perf" data-astro-cid-urmuwcyw>WebGPU</span><span class="hud-sep" aria-hidden="true" data-astro-cid-urmuwcyw>·</span><span class="hud-time" data-role="hud-time" data-astro-cid-urmuwcyw>t = 0.00 s</span></div><div class="hud-actions" data-astro-cid-urmuwcyw><div class="hud-segmented" role="group" aria-label="Interaction mode" data-astro-cid-urmuwcyw><button type="button" class="hud-seg-btn" data-mode="orbit" aria-pressed="false" data-astro-cid-urmuwcyw>Orbit</button><button type="button" class="hud-seg-btn is-active" data-mode="pull" aria-pressed="true" data-astro-cid-urmuwcyw>Pull</button></div><div class="hud-icon-group" role="group" aria-label="Camera view" data-astro-cid-urmuwcyw><button type="button" class="hud-icon-btn" data-action="zoom-out" aria-label="Zoom out" data-astro-cid-urmuwcyw>−</button><button type="button" class="hud-icon-btn" data-action="zoom-in" aria-label="Zoom in" data-astro-cid-urmuwcyw>+</button><button type="button" class="hud-icon-btn hud-icon-reset" data-action="reset-view" aria-label="Reset view" data-astro-cid-urmuwcyw>Reset</button></div><div class="hud-icon-group" data-astro-cid-urmuwcyw><button type="button" class="hud-icon-btn hud-icon-reset" data-action="fullscreen" data-astro-cid-urmuwcyw><span class="fs-enter" data-astro-cid-urmuwcyw>Fullscreen</span><span class="fs-exit" data-astro-cid-urmuwcyw>Exit</span></button></div></div></div><div class="sim-overlay" data-role="overlay" data-astro-cid-urmuwcyw><div class="overlay-inner" data-astro-cid-urmuwcyw><span class="spinner" aria-hidden="true" data-astro-cid-urmuwcyw></span><span data-role="overlay-text" data-astro-cid-urmuwcyw>Initializing WebGPU…</span></div></div><div class="sim-fallback" data-role="fallback" hidden data-astro-cid-urmuwcyw><p class="fallback-title" data-astro-cid-urmuwcyw>WebGPU Required</p><p class="fallback-body" data-role="fallback-reason" data-astro-cid-urmuwcyw>Requires a WebGPU-capable browser.</p></div></div><div class="sim-controls" data-astro-cid-urmuwcyw><div class="ctrl-group ctrl-playback" data-astro-cid-urmuwcyw><button type="button" class="ctrl-btn ctrl-btn--primary" data-action="toggle-play" aria-pressed="true" disabled data-astro-cid-urmuwcyw>Pause</button><button type="button" class="ctrl-btn" data-action="step" disabled data-astro-cid-urmuwcyw>Step</button><button type="button" class="ctrl-btn" data-action="reset" disabled data-astro-cid-urmuwcyw>Reset</button></div><div class="ctrl-params" data-astro-cid-urmuwcyw><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Iterations</span><div class="segmented" role="group" aria-label="Iterations" data-astro-cid-urmuwcyw><button type="button" class="seg-btn is-active" data-iters="5" aria-pressed="true" data-astro-cid-urmuwcyw>5</button><button type="button" class="seg-btn" data-iters="10" aria-pressed="false" data-astro-cid-urmuwcyw>10</button><button type="button" class="seg-btn" data-iters="20" aria-pressed="false" data-astro-cid-urmuwcyw>20</button><button type="button" class="seg-btn" data-iters="30" aria-pressed="false" data-astro-cid-urmuwcyw>30</button></div></div><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Damping</span><div class="segmented" role="group" aria-label="Damping" data-astro-cid-urmuwcyw><button type="button" class="seg-btn" data-damping="off" aria-pressed="false" data-astro-cid-urmuwcyw>Off</button><button type="button" class="seg-btn" data-damping="minimal" aria-pressed="false" data-astro-cid-urmuwcyw>Min</button><button type="button" class="seg-btn is-active" data-damping="low" aria-pressed="true" data-astro-cid-urmuwcyw>Low</button><button type="button" class="seg-btn" data-damping="medium" aria-pressed="false" data-astro-cid-urmuwcyw>Med</button><button type="button" class="seg-btn" data-damping="high" aria-pressed="false" data-astro-cid-urmuwcyw>High</button></div></div><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Mesh</span><div class="segmented" role="group" aria-label="Mesh" data-astro-cid-urmuwcyw><button type="button" class="seg-btn" data-mesh-res="2k" data-mesh-url="./vendor/manipulation_2k.nedo" aria-pressed="false" data-astro-cid-urmuwcyw>2K</button><button type="button" class="seg-btn is-active" data-mesh-res="3k" data-mesh-url="./vendor/manipulation_3k.nedo" aria-pressed="true" data-astro-cid-urmuwcyw>3K</button><button type="button" class="seg-btn" data-mesh-res="4k" data-mesh-url="./vendor/manipulation_4k.nedo" aria-pressed="false" data-astro-cid-urmuwcyw>4K</button></div></div></div></div><dl class="sim-stats" aria-label="Diagnostics" data-astro-cid-urmuwcyw><div class="stat-item"><dt>Mesh</dt><dd data-role="stat-mesh"></dd></div><div class="stat-item"><dt>Solver</dt><dd data-role="stat-solver"></dd></div><div class="stat-item"><dt>Self-contact</dt><dd data-role="stat-contacts"></dd></div><div class="stat-item"><dt>Grad RMS</dt><dd data-role="stat-residual"></dd></div><div class="stat-item"><dt>Motion</dt><dd data-role="stat-motion"></dd></div><div class="stat-item"><dt>Device</dt><dd data-role="stat-gpu"></dd></div></dl></div></figure></div><div role="tabpanel" aria-labelledby="layered-cloth" hidden data-astro-cid-pxoag6xz><figure class="sim-figure" data-astro-cid-urmuwcyw><div class="sim-card" data-nedo-demo="cloth" data-weights-url="./vendor/weights_9d.nedo" data-half-weights-url="./vendor/weights_9d_f16.nedo" data-astro-cid-urmuwcyw><div class="sim-stage" data-astro-cid-urmuwcyw><canvas class="sim-canvas" data-role="canvas" data-cursor="orbit" aria-label="Layered cloth sphere simulation" data-astro-cid-urmuwcyw></canvas><div class="hud-bar" data-astro-cid-urmuwcyw><div class="hud-pill hud-telemetry" aria-live="polite" data-astro-cid-urmuwcyw><span class="hud-dot" data-role="hud-dot" data-state="loading" aria-hidden="true" data-astro-cid-urmuwcyw></span><span class="engine-badge" data-role="hud-engine-badge" data-engine="cblbfgs">CB-LBFGS</span><span class="hud-sep" aria-hidden="true" data-astro-cid-urmuwcyw>·</span><span class="hud-fps" data-role="hud-fps">— FPS</span><span class="hud-sep" aria-hidden="true" data-astro-cid-urmuwcyw>·</span><span class="hud-perf" data-role="hud-perf" data-astro-cid-urmuwcyw>WebGPU</span><span class="hud-sep" aria-hidden="true" data-astro-cid-urmuwcyw>·</span><span class="hud-time" data-role="hud-time" data-astro-cid-urmuwcyw>t = 0.00 s</span></div><div class="hud-actions" data-astro-cid-urmuwcyw><div class="hud-segmented" role="group" aria-label="Interaction mode" data-astro-cid-urmuwcyw><button type="button" class="hud-seg-btn is-active" data-mode="orbit" aria-pressed="true" data-astro-cid-urmuwcyw>Orbit</button><button type="button" class="hud-seg-btn" data-mode="pull" aria-pressed="false" data-astro-cid-urmuwcyw>Pull</button></div><div class="hud-icon-group" role="group" aria-label="Camera view" data-astro-cid-urmuwcyw><button type="button" class="hud-icon-btn" data-action="zoom-out" aria-label="Zoom out" data-astro-cid-urmuwcyw>−</button><button type="button" class="hud-icon-btn" data-action="zoom-in" aria-label="Zoom in" data-astro-cid-urmuwcyw>+</button><button type="button" class="hud-icon-btn hud-icon-reset" data-action="reset-view" aria-label="Reset view" data-astro-cid-urmuwcyw>Reset</button></div><div class="hud-icon-group" data-astro-cid-urmuwcyw><button type="button" class="hud-icon-btn hud-icon-reset" data-action="fullscreen" data-astro-cid-urmuwcyw><span class="fs-enter" data-astro-cid-urmuwcyw>Fullscreen</span><span class="fs-exit" data-astro-cid-urmuwcyw>Exit</span></button></div></div></div><div class="sim-overlay" data-role="overlay" data-astro-cid-urmuwcyw><div class="overlay-inner" data-astro-cid-urmuwcyw><span class="spinner" aria-hidden="true" data-astro-cid-urmuwcyw></span><span data-role="overlay-text" data-astro-cid-urmuwcyw>Initializing WebGPU…</span></div></div><div class="sim-fallback" data-role="fallback" hidden data-astro-cid-urmuwcyw><p class="fallback-title" data-astro-cid-urmuwcyw>WebGPU Required</p><p class="fallback-body" data-role="fallback-reason" data-astro-cid-urmuwcyw>Requires a WebGPU-capable browser.</p></div></div><div class="sim-controls" data-astro-cid-urmuwcyw><div class="ctrl-group ctrl-playback" data-astro-cid-urmuwcyw><button type="button" class="ctrl-btn ctrl-btn--primary" data-action="toggle-play" aria-pressed="true" disabled data-astro-cid-urmuwcyw>Pause</button><button type="button" class="ctrl-btn" data-action="step" disabled data-astro-cid-urmuwcyw>Step</button><button type="button" class="ctrl-btn" data-action="reset" disabled data-astro-cid-urmuwcyw>Drop</button></div><div class="ctrl-params" data-astro-cid-urmuwcyw><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Iterations</span><div class="segmented" role="group" aria-label="Iterations" data-astro-cid-urmuwcyw><button type="button" class="seg-btn is-active" data-iters="5" aria-pressed="true" data-astro-cid-urmuwcyw>5</button><button type="button" class="seg-btn" data-iters="10" aria-pressed="false" data-astro-cid-urmuwcyw>10</button><button type="button" class="seg-btn" data-iters="20" aria-pressed="false" data-astro-cid-urmuwcyw>20</button><button type="button" class="seg-btn" data-iters="30" aria-pressed="false" data-astro-cid-urmuwcyw>30</button></div></div><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Damping</span><div class="segmented" role="group" aria-label="Damping" data-astro-cid-urmuwcyw><button type="button" class="seg-btn" data-damping="off" aria-pressed="false" data-astro-cid-urmuwcyw>Off</button><button type="button" class="seg-btn" data-damping="minimal" aria-pressed="false" data-astro-cid-urmuwcyw>Min</button><button type="button" class="seg-btn is-active" data-damping="low" aria-pressed="true" data-astro-cid-urmuwcyw>Low</button><button type="button" class="seg-btn" data-damping="medium" aria-pressed="false" data-astro-cid-urmuwcyw>Med</button><button type="button" class="seg-btn" data-damping="high" aria-pressed="false" data-astro-cid-urmuwcyw>High</button></div></div></div></div><dl class="sim-stats" aria-label="Diagnostics" data-astro-cid-urmuwcyw><div class="stat-item"><dt>Mesh</dt><dd data-role="stat-mesh"></dd></div><div class="stat-item"><dt>Solver</dt><dd data-role="stat-solver"></dd></div><div class="stat-item"><dt>Self-contact</dt><dd data-role="stat-contacts"></dd></div><div class="stat-item"><dt>Grad RMS</dt><dd data-role="stat-residual"></dd></div><div class="stat-item"><dt>Motion</dt><dd data-role="stat-motion"></dd></div><div class="stat-item"><dt>Device</dt><dd data-role="stat-gpu"></dd></div></dl></div></figure></div><div role="tabpanel" aria-labelledby="squishy-ball" hidden data-astro-cid-pxoag6xz><figure class="sim-figure" data-astro-cid-urmuwcyw><div class="sim-card" data-nedo-demo="ball" data-mesh-url="./vendor/ball_2k.nedo" data-weights-url="./vendor/weights_9d.nedo" data-half-weights-url="./vendor/weights_9d_f16.nedo" data-astro-cid-urmuwcyw><div class="sim-stage" data-astro-cid-urmuwcyw><canvas class="sim-canvas" data-role="canvas" data-cursor="orbit" aria-label="Squishy ball simulation" data-astro-cid-urmuwcyw></canvas><div class="hud-bar" data-astro-cid-urmuwcyw><div class="hud-pill hud-telemetry" aria-live="polite" data-astro-cid-urmuwcyw><span class="hud-dot" data-role="hud-dot" data-state="loading" aria-hidden="true" data-astro-cid-urmuwcyw></span><span class="engine-badge" data-role="hud-engine-badge" data-engine="cblbfgs">CB-LBFGS</span><span class="hud-sep" aria-hidden="true" data-astro-cid-urmuwcyw>·</span><span class="hud-fps" data-role="hud-fps">— FPS</span><span class="hud-sep" aria-hidden="true" data-astro-cid-urmuwcyw>·</span><span class="hud-perf" data-role="hud-perf" data-astro-cid-urmuwcyw>WebGPU</span><span class="hud-sep" aria-hidden="true" data-astro-cid-urmuwcyw>·</span><span class="hud-time" data-role="hud-time" data-astro-cid-urmuwcyw>t = 0.00 s</span></div><div class="hud-actions" data-astro-cid-urmuwcyw><div class="hud-segmented" role="group" aria-label="Interaction mode" data-astro-cid-urmuwcyw><button type="button" class="hud-seg-btn is-active" data-mode="orbit" aria-pressed="true" data-astro-cid-urmuwcyw>Orbit</button><button type="button" class="hud-seg-btn" data-mode="pull" aria-pressed="false" data-astro-cid-urmuwcyw>Pull</button></div><div class="hud-icon-group" role="group" aria-label="Camera view" data-astro-cid-urmuwcyw><button type="button" class="hud-icon-btn" data-action="zoom-out" aria-label="Zoom out" data-astro-cid-urmuwcyw>−</button><button type="button" class="hud-icon-btn" data-action="zoom-in" aria-label="Zoom in" data-astro-cid-urmuwcyw>+</button><button type="button" class="hud-icon-btn hud-icon-reset" data-action="reset-view" aria-label="Reset view" data-astro-cid-urmuwcyw>Reset</button></div><div class="hud-icon-group" data-astro-cid-urmuwcyw><button type="button" class="hud-icon-btn hud-icon-reset" data-action="fullscreen" data-astro-cid-urmuwcyw><span class="fs-enter" data-astro-cid-urmuwcyw>Fullscreen</span><span class="fs-exit" data-astro-cid-urmuwcyw>Exit</span></button></div></div></div><div class="sim-overlay" data-role="overlay" data-astro-cid-urmuwcyw><div class="overlay-inner" data-astro-cid-urmuwcyw><span class="spinner" aria-hidden="true" data-astro-cid-urmuwcyw></span><span data-role="overlay-text" data-astro-cid-urmuwcyw>Initializing WebGPU…</span></div></div><div class="sim-fallback" data-role="fallback" hidden data-astro-cid-urmuwcyw><p class="fallback-title" data-astro-cid-urmuwcyw>WebGPU Required</p><p class="fallback-body" data-role="fallback-reason" data-astro-cid-urmuwcyw>Requires a WebGPU-capable browser.</p></div></div><div class="sim-controls" data-astro-cid-urmuwcyw><div class="ctrl-group ctrl-playback" data-astro-cid-urmuwcyw><button type="button" class="ctrl-btn ctrl-btn--primary" data-action="toggle-play" aria-pressed="true" disabled data-astro-cid-urmuwcyw>Pause</button><button type="button" class="ctrl-btn" data-action="step" disabled data-astro-cid-urmuwcyw>Step</button><button type="button" class="ctrl-btn" data-action="reset" disabled data-astro-cid-urmuwcyw>Drop</button></div><div class="ctrl-params" data-astro-cid-urmuwcyw><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Iterations</span><div class="segmented" role="group" aria-label="Iterations" data-astro-cid-urmuwcyw><button type="button" class="seg-btn is-active" data-iters="5" aria-pressed="true" data-astro-cid-urmuwcyw>5</button><button type="button" class="seg-btn" data-iters="10" aria-pressed="false" data-astro-cid-urmuwcyw>10</button><button type="button" class="seg-btn" data-iters="20" aria-pressed="false" data-astro-cid-urmuwcyw>20</button><button type="button" class="seg-btn" data-iters="30" aria-pressed="false" data-astro-cid-urmuwcyw>30</button></div></div><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Damping</span><div class="segmented" role="group" aria-label="Damping" data-astro-cid-urmuwcyw><button type="button" class="seg-btn" data-damping="off" aria-pressed="false" data-astro-cid-urmuwcyw>Off</button><button type="button" class="seg-btn" data-damping="minimal" aria-pressed="false" data-astro-cid-urmuwcyw>Min</button><button type="button" class="seg-btn is-active" data-damping="low" aria-pressed="true" data-astro-cid-urmuwcyw>Low</button><button type="button" class="seg-btn" data-damping="medium" aria-pressed="false" data-astro-cid-urmuwcyw>Med</button><button type="button" class="seg-btn" data-damping="high" aria-pressed="false" data-astro-cid-urmuwcyw>High</button></div></div><div class="ctrl-param" data-astro-cid-urmuwcyw><span class="ctrl-label" data-astro-cid-urmuwcyw>Stiffness</span><div class="segmented" role="group" aria-label="Stiffness" data-astro-cid-urmuwcyw><button type="button" class="seg-btn" data-young="30000" aria-pressed="false" data-astro-cid-urmuwcyw>30 kPa</button><button type="button" class="seg-btn is-active" data-young="100000" aria-pressed="true" data-astro-cid-urmuwcyw>100 kPa</button><button type="button" class="seg-btn" data-young="300000" aria-pressed="false" data-astro-cid-urmuwcyw>300 kPa</button></div></div></div></div><dl class="sim-stats" aria-label="Diagnostics" data-astro-cid-urmuwcyw><div class="stat-item"><dt>Mesh</dt><dd data-role="stat-mesh"></dd></div><div class="stat-item"><dt>Solver</dt><dd data-role="stat-solver"></dd></div><div class="stat-item"><dt>Self-contact</dt><dd data-role="stat-contacts"></dd></div><div class="stat-item"><dt>Grad RMS</dt><dd data-role="stat-residual"></dd></div><div class="stat-item"><dt>Motion</dt><dd data-role="stat-motion"></dd></div><div class="stat-item"><dt>Device</dt><dd data-role="stat-gpu"></dd></div></dl></div></figure></div></section>
 </main>
 
 <script type="module">
     const setupWarn = document.getElementById("setup-warn");
     const engineBtns = Array.from(document.querySelectorAll("[data-engine-btn]"));
+    const liveFpsVal = document.getElementById("live-fps-val");
     const benchBtn = document.getElementById("btn-bench");
     const benchPanel = document.getElementById("bench-panel");
     const benchTitle = document.getElementById("bench-title");
@@ -283,14 +349,28 @@
         }
         for (const badge of document.querySelectorAll('[data-role="hud-engine-badge"]')) {
             badge.dataset.engine = mode;
-            badge.textContent = mode === "cblbfgs" ? "CB-LBFGS" : "NeDO GNN";
-        }
-        for (const el of document.querySelectorAll('[data-role="stat-solver"]')) {
-            el.textContent =
-                mode === "cblbfgs" ? "CB-LBFGS · M=6 · 0 params" : "NeDO · 114K params · 9D GNN";
+            badge.textContent = mode === "cblbfgs" ? "CB-LBFGS" : "NeDO";
         }
     }
     syncEngineUI(initialEngine);
+
+    // Live solver FPS derived from the active panel's measured ms/step (10 substeps = 1 render frame)
+    setInterval(() => {
+        const panel = document.querySelector('[role="tabpanel"]:not([hidden])');
+        if (!panel) return;
+        const perfEl = panel.querySelector('[data-role="hud-perf"]');
+        const fpsEl = panel.querySelector('[data-role="hud-fps"]');
+        const m = perfEl?.textContent?.match(/([\d.]+)\s*ms\/step/);
+        if (m) {
+            const ms = parseFloat(m[1]);
+            if (ms > 0) {
+                const fps = 100 / ms;
+                const txt = fps >= 100 ? `${Math.round(fps)} FPS` : `${fps.toFixed(1)} FPS`;
+                if (fpsEl) fpsEl.textContent = txt;
+                liveFpsVal.innerHTML = `${txt} <span class="fps-sub">(${ms.toFixed(ms < 10 ? 2 : 1)} ms)</span>`;
+            }
+        }
+    }, 200);
 
     let activeSolver = null;
 
@@ -306,15 +386,14 @@
         btn.addEventListener("click", () => {
             const mode = btn.dataset.engineBtn;
             globalThis.__FAST_CLOTH_DEFAULT_ENGINE = mode;
-            if (activeSolver) {
-                activeSolver.setEngine(mode);
-            }
+            if (activeSolver) activeSolver.setEngine(mode);
             syncEngineUI(mode);
         });
     }
 
     for (const tab of document.querySelectorAll('[role="tab"]')) {
         tab.addEventListener("click", () => {
+            liveFpsVal.textContent = "— FPS";
             queueMicrotask(() => syncEngineUI(globalThis.__FAST_CLOTH_DEFAULT_ENGINE || "cblbfgs"));
         });
     }
@@ -333,14 +412,14 @@
         const K = activeSolver.params.iterations;
         const sceneName = activeSolver.scene;
         const nSteps = sceneName === "manipulation" ? 300 : 600;
-        benchTitle.textContent = `Head-to-Head GPU Benchmark — ${sceneName} (${nSteps} substeps · K=${K} · damping=${activeSolver.params.damping})`;
+        benchTitle.textContent = `${sceneName} (${nSteps} substeps · K=${K})`;
 
         try {
-            benchStatus.textContent = "Warming up & timing NeDO (GNN)…";
+            benchStatus.textContent = "Timing NeDO (GNN)…";
             await new Promise((r) => setTimeout(r, 30));
             const resNedo = await activeSolver.benchmarkEngine("nedo", nSteps, 15, K, 10);
 
-            benchStatus.textContent = "Warming up & timing CB-LBFGS (Ours)…";
+            benchStatus.textContent = "Timing CB-LBFGS (Ours)…";
             await new Promise((r) => setTimeout(r, 30));
             const resOurs = await activeSolver.benchmarkEngine("cblbfgs", nSteps, 15, K, 10);
 
@@ -356,16 +435,14 @@
                     <td class="num ${row.win ? "bench-win" : ""}">${row.r.renderFps.toFixed(1)} FPS</td>
                     <td class="num">${row.r.msPerSub.toFixed(3)} ms</td>
                     <td class="num">${row.r.gradRms.toExponential(2)}</td>
-                    <td class="num">${row.r.maxSpeed.toFixed(3)} m/s</td>
-                    <td class="num">${row.r.vtPairs} / ${row.r.eePairs}</td>
                     <td class="num ${row.win ? "bench-win" : ""}">${row.spd}</td>
                 `;
                 benchTbody.appendChild(tr);
             }
             benchTable.hidden = false;
-            benchStatus.textContent = `Done — CB-LBFGS is ${spd.toFixed(2)}× vs NeDO on this GPU.`;
+            benchStatus.textContent = `CB-LBFGS: ${spd.toFixed(2)}× vs NeDO`;
         } catch (err) {
-            benchStatus.textContent = `Benchmark error: ${err?.message || err}`;
+            benchStatus.textContent = `Error: ${err?.message || err}`;
         } finally {
             activeSolver.reset();
             benchBtn.disabled = false;
