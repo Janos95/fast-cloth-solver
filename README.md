@@ -1,6 +1,6 @@
 # fast-cloth-solver
 
-CUDA (C++17) and WebGPU (WGSL) implementations of a **3×3 block-diagonal preconditioned L-BFGS (`M = 6`)** implicit solver for cloth and tetrahedral FEM simulation, paired with a counting-sort spatial hash, GPU $SE(3)$ rigid broadphase recentering, two-level narrowband compaction, and Displacement-Aware Truncation (DAT).
+CUDA (C++17) and WebGPU (WGSL) implementations of a **Two-Level Additive SPD preconditioned L-BFGS (`M = 6`)** implicit solver for cloth and tetrahedral FEM simulation, paired with a counting-sort spatial hash, clamped GPU $SE(3)$ rigid broadphase recentering, two-level narrowband compaction, and Displacement-Aware Truncation (DAT).
 
 - **Live WebGPU Demo**: **https://janosmeny.com/fast-cloth-solver/** (interactive comparison against NeDO's WebGPU GNN across Manipulation, Cloth Sphere, and Squishy Ball)
 

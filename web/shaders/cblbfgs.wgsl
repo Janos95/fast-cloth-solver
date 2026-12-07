@@ -297,7 +297,8 @@ fn cb_tet_grad_hdiag(@builtin(global_invocation_id) gid: vec3<u32>) {
     let gl = h[2];
     let gi = -gj - gk - gl;
 
-    let scale = sqrt(max(vol * th_u.lam * th_tl.volHScale, 0.0));
+    let vscale = th_tl.volHScale + (1.0 - th_tl.volHScale) * clamp(abs(detF - 1.0) * 2.0, 0.0, 1.0);
+    let scale = sqrt(max(vol * th_u.lam * vscale, 0.0));
     let vj = (c0 * dm[0].x + c1 * dm[1].x + c2 * dm[2].x) * scale;
     let vk = (c0 * dm[0].y + c1 * dm[1].y + c2 * dm[2].y) * scale;
     let vl = (c0 * dm[0].z + c1 * dm[1].z + c2 * dm[2].z) * scale;
@@ -895,10 +896,12 @@ fn cblbfgs_finish_solve(@builtin(local_invocation_id) lid_v: vec3<u32>) {
     var write_slot: i32 = -1;
     var cnt = u32(max(st_get_i32(1u), 0));
 
+    let non_finite = (sy_new != sy_new) || (yPy_new != yPy_new) || (gPg != gPg)
+                  || (abs(sy_new) > 1.0e35) || (abs(yPy_new) > 1.0e35) || (abs(gPg) > 1.0e35);
     let severe_overshoot = (gprev_s_new < 0.0) && (gs_new > fs_p.clearThresh * (-gprev_s_new));
     let contact_kink = (yPy_new > 1.0e-24) && (sy_new < 0.15 * yPy_new);
 
-    if (sy_new <= 0.0 || severe_overshoot || contact_kink) {
+    if (non_finite || sy_new <= 0.0 || severe_overshoot || contact_kink) {
         cnt = 0u;
         if (gprev_s_new < 0.0 && gs_new > 0.0) {
             let opt = (-gprev_s_new) / max(gs_new - gprev_s_new, 1.0e-24);
@@ -1052,10 +1055,68 @@ fn ap_stV3(buf: ptr<storage, array<f32>, read_write>, idx: u32, v: vec3<f32>) {
 
 // =========================================================================
 // 9. Two-Level Additive SPD Graph-Smoothed Preconditioner
-//    M^{-1} = c0 * P^{-1} + c1 * S^p * P^{-1} * S^p
+//    M^{-1} = c0 * P^{-1} + c1 * S^p * (S^p P)^{-1} * S^p
 //    (S v)_i = v_i + sum_{j in N(i), j != i} (w / max(deg_i, deg_j)) * (v_j - v_i)
 //    Strictly SPD for all c0 > 0, c1 >= 0, 0 <= w < 0.5; <= 8 storage buffers/stage!
 // =========================================================================
+
+// Fused (grad, hdiag) smooth step (6 storage buffers exact!)
+// Pass 1: hIn[0..6V] -> hOut[0..6V]; Pass 2: hIn[0..6V] -> hOut[6V..12V]
+@group(0) @binding(0) var<uniform> gh_p: TwoLevelParams;
+@group(0) @binding(1) var<storage, read> gh_rowPtr: array<u32>;
+@group(0) @binding(2) var<storage, read> gh_src: array<u32>;
+@group(0) @binding(3) var<storage, read> gh_gIn: array<f32>;
+@group(0) @binding(4) var<storage, read> gh_hIn: array<f32>;
+@group(0) @binding(5) var<storage, read_write> gh_gOut: array<f32>;
+@group(0) @binding(6) var<storage, read_write> gh_hOut: array<f32>;
+
+fn tl_smooth_gh_impl(i: u32, hOutIdx: u32) {
+    let o = i * 3u;
+    let gi = vec3<f32>(gh_gIn[o], gh_gIn[o + 1u], gh_gIn[o + 2u]);
+    let hi = ld_sym3(&gh_hIn, i);
+    let w = gh_p.w;
+    var gAcc = gi;
+    var hAcc = hi;
+    if (w > 0.0) {
+        let beg = gh_rowPtr[i];
+        let end = gh_rowPtr[i + 1u];
+        let di = f32(end - beg);
+        for (var k = beg; k < end; k = k + 1u) {
+            let j = gh_src[k];
+            if (j == i) { continue; }
+            let dj = f32(gh_rowPtr[j + 1u] - gh_rowPtr[j]);
+            let cij = w / max(di, dj);
+            let jo = j * 3u;
+            let gj = vec3<f32>(gh_gIn[jo], gh_gIn[jo + 1u], gh_gIn[jo + 2u]);
+            gAcc += cij * (gj - gi);
+            let hj = ld_sym3(&gh_hIn, j);
+            hAcc.h00 += cij * (hj.h00 - hi.h00);
+            hAcc.h11 += cij * (hj.h11 - hi.h11);
+            hAcc.h22 += cij * (hj.h22 - hi.h22);
+            hAcc.h01 += cij * (hj.h01 - hi.h01);
+            hAcc.h02 += cij * (hj.h02 - hi.h02);
+            hAcc.h12 += cij * (hj.h12 - hi.h12);
+        }
+    }
+    gh_gOut[o] = gAcc.x; gh_gOut[o + 1u] = gAcc.y; gh_gOut[o + 2u] = gAcc.z;
+    let ho = hOutIdx * 6u;
+    gh_hOut[ho + 0u] = hAcc.h00; gh_hOut[ho + 1u] = hAcc.h11; gh_hOut[ho + 2u] = hAcc.h22;
+    gh_hOut[ho + 3u] = hAcc.h01; gh_hOut[ho + 4u] = hAcc.h02; gh_hOut[ho + 5u] = hAcc.h12;
+}
+
+@compute @workgroup_size(64)
+fn cb_tl_smooth_gh_p1(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= gh_p.V) { return; }
+    tl_smooth_gh_impl(i, i);
+}
+
+@compute @workgroup_size(64)
+fn cb_tl_smooth_gh_p2(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= gh_p.V) { return; }
+    tl_smooth_gh_impl(i, gh_p.V + i);
+}
 
 @group(0) @binding(0) var<uniform> tl_p: TwoLevelParams;
 @group(0) @binding(1) var<storage, read> tl_rowPtr: array<u32>;
@@ -1169,13 +1230,14 @@ fn cb_tl_iter0_pre(@builtin(global_invocation_id) gid: vec3<u32>) {
     e0_vecs[gto] = gti.x; e0_vecs[gto + 1u] = gti.y; e0_vecs[gto + 2u] = gti.z;
 
     let inv = inv_sym3(ld_sym3(&e0_hdiag, i));
-    let z = mul_sym3(inv, gti) * (-e0_p.alpha0 * e0_tl.c1);
+    let invTil = inv_sym3(ld_sym3(&e0_hdiag, V + i));
+    let z = mul_sym3(invTil, gti) * (-e0_p.alpha0 * e0_tl.c1);
     let loc = mul_sym3(inv, gi) * (-e0_p.alpha0 * e0_tl.c0);
     e0_zOut[o] = z.x; e0_zOut[o + 1u] = z.y; e0_zOut[o + 2u] = z.z;
     e0_scOut[o] = loc.x; e0_scOut[o + 1u] = loc.y; e0_scOut[o + 2u] = loc.z;
 }
 
-// Reduce using EXACT M^{-1} = c0 * P^{-1} + c1 * S^p * P^{-1} * S^p (7 storage bufs)
+// Reduce using EXACT M^{-1} = c0 * P^{-1} + c1 * S^p * (S^p P)^{-1} * S^p (7 storage bufs)
 @group(0) @binding(0) var<uniform> er_u: SimUniforms;
 @group(0) @binding(1) var<uniform> er_p: LbfgsParams;
 @group(0) @binding(2) var<uniform> er_tl: TwoLevelParams;
@@ -1213,6 +1275,7 @@ fn cb_tl_reduce(
     var pyn = vec3<f32>(0.0);
     var pytn = vec3<f32>(0.0);
     var inv = Sym3(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    var invTil = Sym3(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
 
     if (is_valid) {
         let xi = rd_v3(&er_cand, i);
@@ -1223,12 +1286,14 @@ fn cb_tl_reduce(
         yn = gi - gp;
         ytn = gti - rd_v3(&er_vecs, VEC_GTIL_PREV * V + i);
         let hi = ld_sym3(&er_hdiag, i);
+        let hti = ld_sym3(&er_hdiag, V + i);
         inv = inv_sym3(hi);
+        invTil = inv_sym3(hti);
         pg = mul_sym3(inv, gi);
-        pgt = mul_sym3(inv, gti);
+        pgt = mul_sym3(invTil, gti);
         ms = mul_sym3(hi, sn);
         pyn = mul_sym3(inv, yn);
-        pytn = mul_sym3(inv, ytn);
+        pytn = mul_sym3(invTil, ytn);
     }
 
     let yMy = c0 * dot(yn, pyn) + c1 * dot(ytn, pytn);
@@ -1261,7 +1326,7 @@ fn cb_tl_reduce(
         let ya = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YBASE + a) * V + i), do_a);
         let yta = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YTIL_BASE + a) * V + i), do_a);
         let pya = select(vec3<f32>(0.0), mul_sym3(inv, ya), do_a);
-        let pyta = select(vec3<f32>(0.0), mul_sym3(inv, yta), do_a);
+        let pyta = select(vec3<f32>(0.0), mul_sym3(invTil, yta), do_a);
 
         let y0 = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YBASE + 0u) * V + i), do_a && (0u < a));
         let y1 = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YBASE + 1u) * V + i), do_a && (1u < a));
@@ -1368,7 +1433,8 @@ fn cb_tl_apply_pre(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let inv = inv_sym3(ld_sym3(&ea_hdiag, i));
-    let z = mul_sym3(inv, qTil) * (ea_tl.c1 * gamma * neg_scale);
+    let invTil = inv_sym3(ld_sym3(&ea_hdiag, V + i));
+    let z = mul_sym3(invTil, qTil) * (ea_tl.c1 * gamma * neg_scale);
     let locAndSc = (mul_sym3(inv, q) * (ea_tl.c0 * gamma) + sc) * neg_scale;
     ap_stV3(&ea_zOut, i, z);
     ap_stV3(&ea_scOut, i, locAndSc);

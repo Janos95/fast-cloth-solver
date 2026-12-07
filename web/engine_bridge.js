@@ -55,6 +55,8 @@ async function getCblbfgsPipelines(device) {
                 pGatherVeShell,
                 pRmsPartial,
                 pFinishSolve,
+                pTlSmoothGhP1,
+                pTlSmoothGhP2,
                 pTlSmooth,
                 pTlSmoothPost,
                 pTlIter0Pre,
@@ -67,6 +69,8 @@ async function getCblbfgsPipelines(device) {
                 mk("cb_gather_ve_shell"),
                 mk("cb_rms_partial"),
                 mk("cblbfgs_finish_solve"),
+                mk("cb_tl_smooth_gh_p1"),
+                mk("cb_tl_smooth_gh_p2"),
                 mk("cb_tl_smooth_step"),
                 mk("cb_tl_smooth_post"),
                 mk("cb_tl_iter0_pre"),
@@ -80,6 +84,8 @@ async function getCblbfgsPipelines(device) {
                 pGatherVeShell,
                 pRmsPartial,
                 pFinishSolve,
+                pTlSmoothGhP1,
+                pTlSmoothGhP2,
                 pTlSmooth,
                 pTlSmoothPost,
                 pTlIter0Pre,
@@ -600,7 +606,9 @@ export class DualEngineSolver extends NedoSolver {
         this.cbTlBufA = track(makeBuf(device, V * 12, RW, "cbTlBufA"));
         this.cbTlBufB = track(makeBuf(device, V * 12, RW, "cbTlBufB"));
         this.cbPartialsBuf = track(makeBuf(device, this.wgVerts64 * 64 * 4, RW, "cbPartials"));
-        this.cbHdiagBuf = track(makeBuf(device, V * 24, RW, "cbHdiag"));
+        // Packed [hdiag(6V), hdiagTil = S^p hdiag (6V)] -> zero extra storage bindings!
+        this.cbHdiagBuf = track(makeBuf(device, 2 * V * 24, RW, "cbHdiag"));
+        this.cbTlHdiagScratch = track(makeBuf(device, V * 24, RW, "cbTlHdiagScratch"));
         this.cbCornerGHBuf = track(makeBuf(device, Math.max(1, T) * 96, RW, "cbCornerGH"));
         this.cbContribsBuf = track(makeBuf(device, MAX_CONTRIBS * 40, GPUBufferUsage.STORAGE, "cbContribs"));
 
@@ -852,11 +860,14 @@ export class DualEngineSolver extends NedoSolver {
         ]);
 
         // Two-Level Additive SPD Preconditioned CB-LBFGS bind groups
-        this.bgTlSmoothGradToA = mkBG(cbPipes.pTlSmooth, [
-            [0, this.cbTlParamsBuf], [1, this.graphRowPtrBuf], [2, this.graphSrcBuf], [3, this.gradBuf], [4, this.cbTlBufA],
+        // M^{-1} = c0 * P^{-1} + c1 * S^2 * (S^2 P)^{-1} * S^2
+        this.bgTlSmoothGhP1 = mkBG(cbPipes.pTlSmoothGhP1, [
+            [0, this.cbTlParamsBuf], [1, this.graphRowPtrBuf], [2, this.graphSrcBuf],
+            [3, this.gradBuf], [4, this.cbHdiagBuf], [5, this.cbTlBufA], [6, this.cbTlHdiagScratch],
         ]);
-        this.bgTlSmoothGradToB = mkBG(cbPipes.pTlSmooth, [
-            [0, this.cbTlParamsBuf], [1, this.graphRowPtrBuf], [2, this.graphSrcBuf], [3, this.gradBuf], [4, this.cbTlBufB],
+        this.bgTlSmoothGhP2 = mkBG(cbPipes.pTlSmoothGhP2, [
+            [0, this.cbTlParamsBuf], [1, this.graphRowPtrBuf], [2, this.graphSrcBuf],
+            [3, this.cbTlBufA], [4, this.cbTlHdiagScratch], [5, this.cbTlBufB], [6, this.cbHdiagBuf],
         ]);
         this.bgTlSmoothAToB = mkBG(cbPipes.pTlSmooth, [
             [0, this.cbTlParamsBuf], [1, this.graphRowPtrBuf], [2, this.graphSrcBuf], [3, this.cbTlBufA], [4, this.cbTlBufB],
@@ -1277,17 +1288,13 @@ export class DualEngineSolver extends NedoSolver {
         const ind = this.bpIndirectBuf;
         const pSteps = this.tlConfig.p;
 
-        // 1. Compute gTil = S^p g into cbTlBufB
-        pass.setPipeline(cb.pTlSmooth);
-        if (pSteps >= 2) {
-            pass.setBindGroup(0, this.bgTlSmoothGradToA);
-            pass.dispatchWorkgroups(this.wgVerts64);
-            pass.setBindGroup(0, this.bgTlSmoothAToB);
-            pass.dispatchWorkgroups(this.wgVerts64);
-        } else {
-            pass.setBindGroup(0, this.bgTlSmoothGradToB);
-            pass.dispatchWorkgroups(this.wgVerts64);
-        }
+        // 1. Compute (gTil, hdiagTil) = (S^2 g, S^2 P) into (cbTlBufB, cbHdiagBuf[6V..12V])
+        pass.setPipeline(cb.pTlSmoothGhP1);
+        pass.setBindGroup(0, this.bgTlSmoothGhP1);
+        pass.dispatchWorkgroups(this.wgVerts64);
+        pass.setPipeline(cb.pTlSmoothGhP2);
+        pass.setBindGroup(0, this.bgTlSmoothGhP2);
+        pass.dispatchWorkgroups(this.wgVerts64);
 
         // 2. Two-Level SPD Preconditioned Compact L-BFGS (M = 6) -> zOut in cbTlBufA, local+hist in disp
         if (this.iterIndex === 0) {
