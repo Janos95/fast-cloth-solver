@@ -133,12 +133,6 @@
 <main class="page-wrap">
     <header class="page-head">
         <h1>Squishy Ball — Live WebGPU Dual-Engine Demo</h1>
-        <p>
-            Exact recreation of the published NeDO WebGPU squishy-ball demo
-            (<code>ball_2k.nedo</code>, 2,068 verts, 5,863 Stable Neo-Hookean tets, incremental DAT + self-contact)
-            with a live toggle between our analytical pure-WGSL <strong>CB-LBFGS (M=6, 0 parameters)</strong>
-            solver and NeDO's published <strong>114K-parameter 9D GNN</strong> on the identical physics pipeline and renderer.
-        </p>
     </header>
 
     <div id="setup-warn" class="setup-warn" hidden>
@@ -297,16 +291,6 @@
                 </table>
             </section>
         </div>
-
-        <figcaption data-astro-cid-urmuwcyw>
-            <strong data-astro-cid-urmuwcyw>Live in-browser dual-engine WebGPU simulation.</strong>
-            Swap cleanly between our analytical pure-WGSL <strong data-astro-cid-urmuwcyw>CB-LBFGS (M=6)</strong>
-            solver and NeDO's published <strong data-astro-cid-urmuwcyw>114K-parameter 9D GNN</strong> on the
-            exact same mesh (2,068 vertices, 5,863 Stable Neo-Hookean tetrahedra, <em data-astro-cid-urmuwcyw>E</em> = 100 kPa,
-            Δ<em data-astro-cid-urmuwcyw>t</em> = 1/300 s), energy, self-contact, incremental DAT, and PBR renderer.
-            Drag to orbit, switch to <em data-astro-cid-urmuwcyw>Pull</em> (or hold <kbd data-astro-cid-urmuwcyw>Shift</kbd>)
-            to stretch the ball, or click <strong data-astro-cid-urmuwcyw>Benchmark Both</strong> to time both engines head-to-head on your GPU.
-        </figcaption>
     </figure>
 </main>
 
