@@ -303,19 +303,27 @@ fn cb_tet_grad_hdiag(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // =========================================================================
-// 2. Fused Self-Contact Gradient + 3x3 Hessian (VT & EE, 8 storage buffers)
-//    Zero float CAS loops! Pushes both grad & Sym3 into lock-free linked list.
+// 2. Fused Narrowband Self-Contact Gradient + 3x3 Hessian (VT + Undirected EE)
+//    Single fused indirect dispatch, 8 storage buffers exact, zero float CAS!
 // =========================================================================
 
+struct BpContactParams {
+    offFaces: u32,
+    offEdges: u32,
+    offGradVt: u32,
+    offGradEe: u32,
+};
+
 @group(0) @binding(0) var<uniform> cc_u: SimUniforms;
-@group(0) @binding(1) var<storage, read_write> cc_scalars: SimScalars;
-@group(0) @binding(2) var<storage, read> cc_x: array<f32>;
-@group(0) @binding(3) var<storage, read> cc_cur: array<f32>;
-@group(0) @binding(4) var<storage, read> cc_prims: array<u32>;
-@group(0) @binding(5) var<storage, read> cc_pairFirst: array<u32>;
-@group(0) @binding(6) var<storage, read> cc_pairSecond: array<u32>;
-@group(0) @binding(7) var<storage, read_write> cc_contactHeads: array<atomic<u32>>;
-@group(0) @binding(8) var<storage, read_write> cc_contribs: array<CbContactNode>;
+@group(0) @binding(1) var<uniform> cc_bp: BpContactParams;
+@group(0) @binding(2) var<storage, read_write> cc_scalars: SimScalars;
+@group(0) @binding(3) var<storage, read> cc_x: array<f32>;
+@group(0) @binding(4) var<storage, read> cc_cur: array<f32>;
+@group(0) @binding(5) var<storage, read> cc_filt: array<u32>;
+@group(0) @binding(6) var<storage, read> cc_pairs: array<u32>;
+@group(0) @binding(7) var<storage, read> cc_meta: array<u32>;
+@group(0) @binding(8) var<storage, read_write> cc_contactHeads: array<atomic<u32>>;
+@group(0) @binding(9) var<storage, read_write> cc_contribs: array<CbContactNode>;
 
 fn cc_readX(idx: u32) -> vec3<f32> {
     let o = idx * 3u;
@@ -388,149 +396,157 @@ fn triClosest(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, p: vec3<f32>) -> vec3<f3
 }
 
 @compute @workgroup_size(128)
-fn cb_contact_vt_grad_hdiag(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let count = min(atomicLoad(&cc_scalars.vtCount), cc_u.maxVtPairs);
-    let stride = nwg.x * 128u;
+fn cb_contact_vtee_grad_hdiag(
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+    @builtin(workgroup_id) wgid: vec3<u32>
+) {
+    let lid = lid_v.x;
+    let wgVt = cc_meta[23u]; // M_GRAD_WG_VT
     let r = cc_u.clothRadius;
     let r2 = r * r;
-    var pair = gid.x;
-    while (pair < count) {
-        let v0 = cc_pairFirst[pair];
-        let face = cc_pairSecond[pair];
-        let fo = face * 3u;
-        let v1 = cc_prims[fo];
-        let v2 = cc_prims[fo + 1u];
-        let v3 = cc_prims[fo + 2u];
-        let p = cc_readX(v0);
-        let a = cc_readX(v1);
-        let b = cc_readX(v2);
-        let c = cc_readX(v3);
 
-        let lo = min(a, min(b, c));
-        let hi = max(a, max(b, c));
-        let mag = max(1.0, max(maxComp3(abs(p)), max(maxComp3(abs(lo)), maxComp3(abs(hi)))));
-        let cutoff = r + 40.0 * max(1.0e-6, 4.76837158203125e-7 * mag);
-        let gap = max(max(lo - p, p - hi), vec3<f32>(0.0));
-        if (dot(gap, gap) <= cutoff * cutoff) {
-            let ab = b - a;
-            let ac = c - a;
-            let axis = cross(ab, ac);
-            let axisSq = dot(axis, axis);
-            let edgeSq = max(dot(ab, ab), max(dot(ac, ac), dot(c - b, c - b)));
-            let ptAxis = dot(p - a, axis);
-            let bAxis = dot(ab, axis);
-            let cAxis = dot(ac, axis);
-            let loAxis = min(0.0, min(bAxis, cAxis));
-            let hiAxis = max(0.0, max(bAxis, cAxis));
-            let sepAxis = max(0.0, max(loAxis - ptAxis, ptAxis - hiAxis));
-            if (!(axisSq > 1.0e-6 * edgeSq * edgeSq && sepAxis * sepAxis > cutoff * cutoff * axisSq)) {
-                let bary = triClosest(a, b, c, p);
-                let cl = a * bary.x + b * bary.y + c * bary.z;
-                let sep = p - cl;
-                let d2 = dot(sep, sep);
-                if (d2 < r2 && d2 > 0.0) {
-                    let d = sqrt(d2);
-                    let n = sep / d;
-                    let pen = r - d;
-                    let kn = 2.0 * cc_u.clothStiffness * (pen / r);
-                    let load = cc_u.clothStiffness * (pen / r) * pen;
-                    let w = vec4<f32>(1.0, -bary.x, -bary.y, -bary.z);
-                    let rel = w.x * (p - cc_readCur(v0))
-                            + w.y * (a - cc_readCur(v1))
-                            + w.z * (b - cc_readCur(v2))
-                            + w.w * (c - cc_readCur(v3));
-                    let fgk = frictionGradAndKf(rel, n, cc_u.friction * load, cc_u.frictionEps);
-                    let fBase = -load * n + fgk.xyz;
-                    let kf = fgk.w;
-                    recordContactGH(v0, w.x, fBase, n, kn, kf);
-                    recordContactGH(v1, w.y, fBase, n, kn, kf);
-                    recordContactGH(v2, w.z, fBase, n, kn, kf);
-                    recordContactGH(v3, w.w, fBase, n, kn, kf);
-                }
-            }
-        }
-        pair += stride;
-    }
-}
+    if (wgid.x < wgVt) {
+        let count = cc_meta[2u]; // M_GRAD_VT
+        let stride = wgVt * 128u;
+        let base = cc_bp.offGradVt;
+        var pair = wgid.x * 128u + lid;
+        while (pair < count) {
+            let v0 = cc_pairs[base + pair * 2u];
+            let face = cc_pairs[base + pair * 2u + 1u];
+            let fo = cc_bp.offFaces + face * 3u;
+            let v1 = cc_filt[fo];
+            let v2 = cc_filt[fo + 1u];
+            let v3 = cc_filt[fo + 2u];
+            let p = cc_readX(v0);
+            let a = cc_readX(v1);
+            let b = cc_readX(v2);
+            let c = cc_readX(v3);
 
-@compute @workgroup_size(128)
-fn cb_contact_ee_grad_hdiag(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let count = min(atomicLoad(&cc_scalars.eeCount), cc_u.maxEePairs);
-    let stride = nwg.x * 128u;
-    let r = cc_u.clothRadius;
-    let r2 = r * r;
-    var pair = gid.x;
-    while (pair < count) {
-        let e0 = cc_pairFirst[pair];
-        let e1 = cc_pairSecond[pair];
-        let a0 = cc_prims[e0 * 2u];
-        let a1 = cc_prims[e0 * 2u + 1u];
-        let b0 = cc_prims[e1 * 2u];
-        let b1 = cc_prims[e1 * 2u + 1u];
-        let pa0 = cc_readX(a0); let pa1 = cc_readX(a1);
-        let pb0 = cc_readX(b0); let pb1 = cc_readX(b1);
-
-        let lo1 = min(pa0, pa1); let hi1 = max(pa0, pa1);
-        let lo2 = min(pb0, pb1); let hi2 = max(pb0, pb1);
-        let mag = max(1.0, max(max(maxComp3(abs(lo1)), maxComp3(abs(hi1))), max(maxComp3(abs(lo2)), maxComp3(abs(hi2)))));
-        let cutoff = r + 40.0 * max(1.0e-6, 4.76837158203125e-7 * mag);
-        let gap = max(max(lo1 - hi2, lo2 - hi1), vec3<f32>(0.0));
-        if (dot(gap, gap) <= cutoff * cutoff) {
-            let d1 = pa1 - pa0; let d2 = pb1 - pb0;
-            let axis = cross(d1, d2);
-            let axisSq = dot(axis, axis);
-            let bAxis = dot(d1, axis);
-            let cAxis = dot(pb0 - pa0, axis);
-            let dAxis = dot(pb1 - pa0, axis);
-            let sepAxis = max(0.0, max(min(0.0, bAxis) - max(cAxis, dAxis), min(cAxis, dAxis) - max(0.0, bAxis)));
-            if (!(axisSq > 1.0e-8 * dot(d1, d1) * dot(d2, d2) && sepAxis * sepAxis > cutoff * cutoff * axisSq)) {
-                let rv = pa0 - pb0;
-                let a = dot(d1, d1); let e = dot(d2, d2); let f = dot(d2, rv);
-                var s = 0.0; var t = 0.0;
-                if (a <= 1.0e-18 && e <= 1.0e-18) {
-                    s = 0.0; t = 0.0;
-                } else if (a <= 1.0e-18) {
-                    t = clamp(f / e, 0.0, 1.0);
-                } else {
-                    let c = dot(d1, rv);
-                    if (e <= 1.0e-18) {
-                        s = clamp(-c / a, 0.0, 1.0);
-                    } else {
-                        let b = dot(d1, d2);
-                        let denom = a * e - b * b;
-                        if (denom > cc_u.edgeParallelEps * a * e) {
-                            s = clamp((b * f - c * e) / denom, 0.0, 1.0);
-                        } else {
-                            s = 0.5;
-                        }
-                        t = (b * s + f) / e;
-                        if (t < 0.0) { t = 0.0; s = clamp(-c / a, 0.0, 1.0); }
-                        else if (t > 1.0) { t = 1.0; s = clamp((b - c) / a, 0.0, 1.0); }
+            let lo = min(a, min(b, c));
+            let hi = max(a, max(b, c));
+            let mag = max(1.0, max(maxComp3(abs(p)), max(maxComp3(abs(lo)), maxComp3(abs(hi)))));
+            let cutoff = r + 40.0 * max(1.0e-6, 4.76837158203125e-7 * mag);
+            let gap = max(max(lo - p, p - hi), vec3<f32>(0.0));
+            if (dot(gap, gap) <= cutoff * cutoff) {
+                let ab = b - a;
+                let ac = c - a;
+                let axis = cross(ab, ac);
+                let axisSq = dot(axis, axis);
+                let edgeSq = max(dot(ab, ab), max(dot(ac, ac), dot(c - b, c - b)));
+                let ptAxis = dot(p - a, axis);
+                let bAxis = dot(ab, axis);
+                let cAxis = dot(ac, axis);
+                let loAxis = min(0.0, min(bAxis, cAxis));
+                let hiAxis = max(0.0, max(bAxis, cAxis));
+                let sepAxis = max(0.0, max(loAxis - ptAxis, ptAxis - hiAxis));
+                if (!(axisSq > 1.0e-6 * edgeSq * edgeSq && sepAxis * sepAxis > cutoff * cutoff * axisSq)) {
+                    let bary = triClosest(a, b, c, p);
+                    let cl = a * bary.x + b * bary.y + c * bary.z;
+                    let sep = p - cl;
+                    let d2 = dot(sep, sep);
+                    if (d2 < r2 && d2 > 0.0) {
+                        let d = sqrt(d2);
+                        let n = sep / d;
+                        let pen = r - d;
+                        let kn = 2.0 * cc_u.clothStiffness * (pen / r);
+                        let load = cc_u.clothStiffness * (pen / r) * pen;
+                        let w = vec4<f32>(1.0, -bary.x, -bary.y, -bary.z);
+                        let rel = w.x * (p - cc_readCur(v0))
+                                + w.y * (a - cc_readCur(v1))
+                                + w.z * (b - cc_readCur(v2))
+                                + w.w * (c - cc_readCur(v3));
+                        let fgk = frictionGradAndKf(rel, n, cc_u.friction * load, cc_u.frictionEps);
+                        let fBase = -load * n + fgk.xyz;
+                        let kf = fgk.w;
+                        recordContactGH(v0, w.x, fBase, n, kn, kf);
+                        recordContactGH(v1, w.y, fBase, n, kn, kf);
+                        recordContactGH(v2, w.z, fBase, n, kn, kf);
+                        recordContactGH(v3, w.w, fBase, n, kn, kf);
                     }
                 }
-                let sep = (pa0 + d1 * s) - (pb0 + d2 * t);
-                let dist2 = dot(sep, sep);
-                if (dist2 < r2 && dist2 > 0.0) {
-                    let d = sqrt(dist2);
-                    let n = sep / d;
-                    let pen = r - d;
-                    let kn = 2.0 * cc_u.clothStiffness * (pen / r);
-                    let load = cc_u.clothStiffness * (pen / r) * pen;
-                    let w0 = 1.0 - s; let w1 = s; let w2 = t - 1.0; let w3 = -t;
-                    let rel = w0 * (pa0 - cc_readCur(a0))
-                            + w1 * (pa1 - cc_readCur(a1))
-                            + w2 * (pb0 - cc_readCur(b0))
-                            + w3 * (pb1 - cc_readCur(b1));
-                    let fgk = frictionGradAndKf(rel, n, cc_u.friction * load, cc_u.frictionEps);
-                    let fBase = -load * n + fgk.xyz;
-                    let kf = fgk.w;
-                    // Directed EE pairs in NeDO scatter only onto source edge endpoints (a0, a1)
-                    recordContactGH(a0, w0, fBase, n, kn, kf);
-                    recordContactGH(a1, w1, fBase, n, kn, kf);
+            }
+            pair += stride;
+        }
+    } else {
+        let wgEe = cc_meta[24u]; // M_GRAD_WG_EE
+        let count = cc_meta[3u]; // M_GRAD_EE
+        let stride = wgEe * 128u;
+        let base = cc_bp.offGradEe;
+        var pair = (wgid.x - wgVt) * 128u + lid;
+        while (pair < count) {
+            let e0 = cc_pairs[base + pair * 2u];
+            let e1 = cc_pairs[base + pair * 2u + 1u];
+            let a0 = cc_filt[cc_bp.offEdges + e0 * 2u];
+            let a1 = cc_filt[cc_bp.offEdges + e0 * 2u + 1u];
+            let b0 = cc_filt[cc_bp.offEdges + e1 * 2u];
+            let b1 = cc_filt[cc_bp.offEdges + e1 * 2u + 1u];
+            let pa0 = cc_readX(a0); let pa1 = cc_readX(a1);
+            let pb0 = cc_readX(b0); let pb1 = cc_readX(b1);
+
+            let lo1 = min(pa0, pa1); let hi1 = max(pa0, pa1);
+            let lo2 = min(pb0, pb1); let hi2 = max(pb0, pb1);
+            let mag = max(1.0, max(max(maxComp3(abs(lo1)), maxComp3(abs(hi1))), max(maxComp3(abs(lo2)), maxComp3(abs(hi2)))));
+            let cutoff = r + 40.0 * max(1.0e-6, 4.76837158203125e-7 * mag);
+            let gap = max(max(lo1 - hi2, lo2 - hi1), vec3<f32>(0.0));
+            if (dot(gap, gap) <= cutoff * cutoff) {
+                let d1 = pa1 - pa0; let d2 = pb1 - pb0;
+                let axis = cross(d1, d2);
+                let axisSq = dot(axis, axis);
+                let bAxis = dot(d1, axis);
+                let cAxis = dot(pb0 - pa0, axis);
+                let dAxis = dot(pb1 - pa0, axis);
+                let sepAxis = max(0.0, max(min(0.0, bAxis) - max(cAxis, dAxis), min(cAxis, dAxis) - max(0.0, bAxis)));
+                if (!(axisSq > 1.0e-8 * dot(d1, d1) * dot(d2, d2) && sepAxis * sepAxis > cutoff * cutoff * axisSq)) {
+                    let rv = pa0 - pb0;
+                    let a = dot(d1, d1); let e = dot(d2, d2); let f = dot(d2, rv);
+                    var s = 0.0; var t = 0.0;
+                    if (a <= 1.0e-18 && e <= 1.0e-18) {
+                        s = 0.0; t = 0.0;
+                    } else if (a <= 1.0e-18) {
+                        t = clamp(f / e, 0.0, 1.0);
+                    } else {
+                        let c = dot(d1, rv);
+                        if (e <= 1.0e-18) {
+                            s = clamp(-c / a, 0.0, 1.0);
+                        } else {
+                            let b = dot(d1, d2);
+                            let denom = a * e - b * b;
+                            if (denom > cc_u.edgeParallelEps * a * e) {
+                                s = clamp((b * f - c * e) / denom, 0.0, 1.0);
+                            } else {
+                                s = 0.5;
+                            }
+                            t = (b * s + f) / e;
+                            if (t < 0.0) { t = 0.0; s = clamp(-c / a, 0.0, 1.0); }
+                            else if (t > 1.0) { t = 1.0; s = clamp((b - c) / a, 0.0, 1.0); }
+                        }
+                    }
+                    let sep = (pa0 + d1 * s) - (pb0 + d2 * t);
+                    let dist2 = dot(sep, sep);
+                    if (dist2 < r2 && dist2 > 0.0) {
+                        let d = sqrt(dist2);
+                        let n = sep / d;
+                        let pen = r - d;
+                        let kn = 2.0 * cc_u.clothStiffness * (pen / r);
+                        let load = cc_u.clothStiffness * (pen / r) * pen;
+                        let w0 = 1.0 - s; let w1 = s; let w2 = t - 1.0; let w3 = -t;
+                        let rel = w0 * (pa0 - cc_readCur(a0))
+                                + w1 * (pa1 - cc_readCur(a1))
+                                + w2 * (pb0 - cc_readCur(b0))
+                                + w3 * (pb1 - cc_readCur(b1));
+                        let fgk = frictionGradAndKf(rel, n, cc_u.friction * load, cc_u.frictionEps);
+                        let fBase = -load * n + fgk.xyz;
+                        let kf = fgk.w;
+                        // Undirected EE pairs scatter onto ALL 4 endpoints (matches CUDA emit_contact_dev!)
+                        recordContactGH(a0, w0, fBase, n, kn, kf);
+                        recordContactGH(a1, w1, fBase, n, kn, kf);
+                        recordContactGH(b0, w2, fBase, n, kn, kf);
+                        recordContactGH(b1, w3, fBase, n, kn, kf);
+                    }
                 }
             }
+            pair += stride;
         }
-        pair += stride;
     }
 }
 
