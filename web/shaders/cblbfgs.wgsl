@@ -841,7 +841,7 @@ fn rd_v3(buf: ptr<storage, array<f32>, read>, idx: u32) -> vec3<f32> {
 }
 
 // =========================================================================
-// 7. CB-LBFGS Finish + 6x6 Compact Solve (2 storage buffers, race-free!)
+// 7. L-BFGS Finish + 6x6 Compact Solve (2 storage buffers, race-free!)
 // =========================================================================
 
 @group(0) @binding(0) var<uniform> fs_p: LbfgsParams;

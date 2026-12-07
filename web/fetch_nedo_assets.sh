@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Fetches the published NeDO squishy-ball WebGPU demo assets (~750 KB total)
 # from https://zhoujingyu.com/nedo/ into web/vendor/ so our side-by-side
-# CB-LBFGS vs. NeDO WebGPU demo can run locally with an engine toggle.
+# L-BFGS vs. NeDO WebGPU demo can run locally with an engine toggle.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT="$SCRIPT_DIR/vendor"

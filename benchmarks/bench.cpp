@@ -216,7 +216,7 @@ static void print_usage() {
         "Usage: ./bench [scene|procedural|all ...] [options]\n"
         "Options:\n"
         "  --data <dir>   Path to nedo-examples directory (default: data/nedo-examples or ../nedo-examples)\n"
-        "  --iters <K>    Override CB-LBFGS iterations per substep\n"
+        "  --iters <K>    Override L-BFGS iterations per substep\n"
         "  --match-k      Run each scene at NeDO's exact YAML iteration count\n"
         "  --runs <R>     Repeat each scene R times and report median timing (default: 1)\n"
         "  --steps <N>    Override number of substeps\n"

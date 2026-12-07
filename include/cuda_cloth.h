@@ -71,7 +71,7 @@ void cuda_engine_set_early_exit(void* engine, float tol);
  * body_seq_ptr:   device float[(n_steps + 1) * n_bverts * 3] or 0.
  * attach_seq_ptr: device float[n_steps * n_attach * 3] or 0.
  * pin_seq_ptr:    device float[n_steps * n_pins * 3] or 0.
- * iterations:     maximum CB-LBFGS iterations per substep (K).
+ * iterations:     maximum L-BFGS iterations per substep (K).
  */
 void cuda_engine_step_many_gpu(
     void* engine, int n_steps,

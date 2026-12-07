@@ -1,6 +1,6 @@
 // =========================================================================
 // DualEngineSolver: swaps cleanly between our full CUDA-architecture pure-WGSL
-// solver (Two-Level Additive SPD Preconditioned CB-LBFGS M=6 + 16^3 spatial
+// solver (Two-Level Additive SPD Preconditioned L-BFGS M=6 + 16^3 spatial
 // hash + incremental GPU SE(3) rigid recentering + two-level narrowband +
 // undirected EE + exact DAT + fused gather/vertex-energy) and NeDO's published
 // WebGPU GNN backend across ALL 3 scenes.
@@ -859,7 +859,7 @@ export class DualEngineSolver extends NedoSolver {
             [2, this.rmsPartialBuf],
         ]);
 
-        // Two-Level Additive SPD Preconditioned CB-LBFGS bind groups
+        // Two-Level Additive SPD Preconditioned L-BFGS bind groups
         // M^{-1} = c0 * P^{-1} + c1 * S^2 * (S^2 P)^{-1} * S^2
         this.bgTlSmoothGhP1 = mkBG(cbPipes.pTlSmoothGhP1, [
             [0, this.cbTlParamsBuf], [1, this.graphRowPtrBuf], [2, this.graphSrcBuf],

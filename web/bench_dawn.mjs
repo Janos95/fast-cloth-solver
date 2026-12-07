@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // =========================================================================
 // Headless Native WebGPU (Google Dawn / Vulkan) Benchmark:
-// Compares fast-cloth-solver CB-LBFGS (WGSL) vs. NeDO GNN (WGSL) on the
+// Compares fast-cloth-solver L-BFGS (WGSL) vs. NeDO GNN (WGSL) on the
 // exact published squishy-ball demo mesh (ball_2k.nedo, 2,068 verts, 5,863 tets).
 // =========================================================================
 
@@ -126,7 +126,7 @@ async function main() {
             `${"NeDO (GNN)".padEnd(17)} | ${String(K).padStart(2)} | ${resNedo.renderFps.toFixed(1).padStart(11)} | ${resNedo.msPerSub.toFixed(3).padStart(11)} | ${resNedo.gradRms.toExponential(2).padStart(10)} | ${String(resNedo.invertedTets).padStart(7)} | ${String(resNedo.vtPairs).padStart(4)}/${String(resNedo.eePairs).padEnd(5)} | 1.00x`
         );
         console.log(
-            `${"CB-LBFGS (Ours)".padEnd(17)} | ${String(K).padStart(2)} | ${resOurs.renderFps.toFixed(1).padStart(11)} | ${resOurs.msPerSub.toFixed(3).padStart(11)} | ${resOurs.gradRms.toExponential(2).padStart(10)} | ${String(resOurs.invertedTets).padStart(7)} | ${String(resOurs.vtPairs).padStart(4)}/${String(resOurs.eePairs).padEnd(5)} | ${spd.toFixed(2)}x`
+            `${"L-BFGS (Ours)".padEnd(17)} | ${String(K).padStart(2)} | ${resOurs.renderFps.toFixed(1).padStart(11)} | ${resOurs.msPerSub.toFixed(3).padStart(11)} | ${resOurs.gradRms.toExponential(2).padStart(10)} | ${String(resOurs.invertedTets).padStart(7)} | ${String(resOurs.vtPairs).padStart(4)}/${String(resOurs.eePairs).padEnd(5)} | ${spd.toFixed(2)}x`
         );
     }
     console.log("----------------------------------------------------------------------------------------------------");

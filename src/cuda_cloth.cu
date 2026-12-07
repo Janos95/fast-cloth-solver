@@ -145,7 +145,7 @@ struct EngineState {
     float* se3_buf;               // [0..5]=means(6), [6..14]=H(9)
     float* se3_fbuf;              // [0..8]=R(9), [9..14]=lo/hi(6), [15]=cur_max2, [16]=se3_p0_max2, [17]=se3_both_max2
 
-    // CB-LBFGS (M=6) + Two-Level Additive SPD Preconditioner scratch (FP32)
+    // L-BFGS (M=6) + Two-Level Additive SPD Preconditioner scratch (FP32)
     Vec3* s_buf;                  // 6*V
     Vec3* y_buf;                  // 6*V
     Vec3* y_til_buf;              // 6*V (S^p y)
@@ -1167,7 +1167,7 @@ void cloth_ee_grad_kernel(EngineState S) {
 }
 
 // =========================================================================
-// Two-Level Additive SPD Preconditioned CB-LBFGS (M = 6)
+// Two-Level Additive SPD Preconditioned L-BFGS (M = 6)
 //   M^{-1} = c0 * P^{-1} + c1 * S^2 * P^{-1} * S^2
 //   (S v)_i = v_i + sum_{j in N_free(i)} (w / max(deg_i, deg_j)) * (v_j - v_i)
 // =========================================================================
@@ -2131,7 +2131,7 @@ public:
             int eblk = (S.E + 255) / 256;
 
             // ONE continuous 3-stream capture for ENTIRE iteration:
-            //   3-Stream Grad+HDiag -> Zero-Stack CB-LBFGS -> 2-Stream Narrowband DAT -> Apply!
+            //   3-Stream Grad+HDiag -> Zero-Stack L-BFGS -> 2-Stream Narrowband DAT -> Apply!
             g_it.capture([&]() {
                 bool has_self_c = (S.cloth_stiffness > 0.0f && (S.F + S.E) > 0);
                 if (has_self_c) {
@@ -2187,7 +2187,7 @@ public:
                     }
                 }
 
-                // Two-Level Additive SPD Preconditioned CB-LBFGS (M = 6, p = 2)
+                // Two-Level Additive SPD Preconditioned L-BFGS (M = 6, p = 2)
                 // M^{-1} = c0 * P^{-1} + c1 * S^2 * (S^2 P)^{-1} * S^2
                 tl_smooth_gh_step_kernel<<<vblk, 256, 0, sA>>>(S, S.grad, S.hdiag, S.tl_buf_a, S.tl_hdiag_a);
                 tl_smooth_gh_step_kernel<<<vblk, 256, 0, sA>>>(S, S.tl_buf_a, S.tl_hdiag_a, S.tl_buf_b, S.tl_hdiag_b);
