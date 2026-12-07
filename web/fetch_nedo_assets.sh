@@ -11,8 +11,11 @@ mkdir -p "$OUT"
 
 BASE="https://zhoujingyu.com"
 
-echo "Fetching NeDO squishy-ball mesh, weights, and WebGPU demo runtime into $OUT..."
+echo "Fetching NeDO 3-scene meshes, weights, and WebGPU demo runtime into $OUT..."
 curl -fsSL "$BASE/_astro/ball_2k.DQdM6wzc.nedo" -o "$OUT/ball_2k.nedo"
+curl -fsSL "$BASE/_astro/manipulation_2k.BRrYogZQ.nedo" -o "$OUT/manipulation_2k.nedo"
+curl -fsSL "$BASE/_astro/manipulation_3k.3NDpo2Gh.nedo" -o "$OUT/manipulation_3k.nedo"
+curl -fsSL "$BASE/_astro/manipulation_4k.DI65Zr_z.nedo" -o "$OUT/manipulation_4k.nedo"
 curl -fsSL "$BASE/_astro/weights_9d.CqYBvygX.nedo" -o "$OUT/weights_9d.nedo"
 curl -fsSL "$BASE/_astro/weights_9d_f16.Ci-2VXOA.nedo" -o "$OUT/weights_9d_f16.nedo"
 curl -fsSL "$BASE/_astro/SimulationExamples.astro_astro_type_script_index_0_lang.BwoOoxvj.js" -o "$OUT/nedo_runtime.js"
@@ -36,7 +39,7 @@ rt = rt.replace(
     "if(typeof document<`u`)for(let e of document.querySelectorAll(`[data-simulation-examples]`)){",
 )
 old_exp = "export{m as a,h as c,t as d,p as i,a as l,ie as n,f as o,D as r,b as s,Oe as t,i as u};"
-new_exp = "export{m as a,h as c,t as d,p as i,a as l,ie as n,f as o,D as r,b as s,Oe as t,i as u,O as buildBallMesh,s as loadMeshAsset,c as loadWeightsAsset,Je as mountNedoDemo};"
+new_exp = "export{m as a,h as c,t as d,p as i,a as l,ie as n,f as o,D as r,b as s,Oe as t,i as u,O as buildBallMesh,A as buildClothMesh,j as loadManipulationAsset,s as loadMeshAsset,c as loadWeightsAsset,Je as mountNedoDemo};"
 assert old_exp in rt, "Unexpected export signature in nedo_runtime.js"
 rt = rt.replace(old_exp, new_exp)
 rt_path.write_text(rt)

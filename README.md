@@ -79,10 +79,10 @@ Official NeDO baseline measured with `nedo.solver.Solver` + `checkpoints/2026-12
 
 - **Live Demo (GitHub Pages)**: **https://janosmeny.com/fast-cloth-solver/** (requires a WebGPU-capable browser such as Chrome, Edge, or Safari)
 
-`web/` adds a portable, fused pure-WGSL **CB-LBFGS (`M = 6`)** WebGPU backend ([`web/shaders/cblbfgs.wgsl`](web/shaders/cblbfgs.wgsl), [`web/engine_bridge.js`](web/engine_bridge.js)) and recreates NeDO's published in-browser Squishy Ball demo ([`web/index.html`](web/index.html)) with a **live engine toggle (`CB-LBFGS (Ours)` ↔ `NeDO (GNN)`)** and an inline **Benchmark Both** button.
+`web/` adds a portable, fused pure-WGSL **CB-LBFGS (`M = 6`)** WebGPU backend ([`web/shaders/cblbfgs.wgsl`](web/shaders/cblbfgs.wgsl), [`web/engine_bridge.js`](web/engine_bridge.js)) and recreates all 3 scenes from NeDO's published in-browser WebGPU demo ([`web/index.html`](web/index.html): **Manipulation** T-shirt folding `2K/3K/4K`, **Cloth Sphere**, and **Squishy Ball**) with a prominent top-of-page **Solver Engine toggle (`CB-LBFGS (Ours)` ↔ `NeDO (GNN)`)** and a **Benchmark Both** button.
 
-- **Fused, minimum-spec-compliant WGSL**: strictly `<= 8` storage buffers per shader stage and `<= 4 KB` workgroup memory, zero float CAS loops (lock-free linked-list contact nodes carry both `vec3` gradient and exact normal+friction `Sym3` Hessian), interleaved `[grad.xyz, volVec.xyz]` tet-corner CSR gather (`wg=32`), iter-0 specialized fast path (skips reset/reduce/6×6 solve), 12-lane batched workgroup reduction with uniform `maxSlots` bound (`3.5×` fewer barriers), and 4-way cooperative block reduction (`wg=256`).
-- **Apples-to-apples engine swap**: `DualEngineSolver` extends NeDO's published `NedoSolver` and shares 100% of the mesh (`ball_2k.nedo`), Stable Neo-Hookean tet elasticity, VT/EE self-contact & Coulomb friction, BVH broadphase, DAT truncation, and PBR renderer—swapping only the optimizer & gradient/Hessian assembly.
+- **Fused, minimum-spec-compliant WGSL**: strictly `<= 8` storage buffers per shader stage and `<= 4 KB` workgroup memory, zero float CAS loops (lock-free linked-list contact nodes carry both `vec3` gradient and exact normal+friction `Sym3` Hessian), interleaved `[grad.xyz, volVec.xyz]` tet-corner CSR gather (`wg=32`), shell/cloth static isotropic Hessian + gather path, iter-0 specialized fast path (skips reset/reduce/6×6 solve), 12-lane batched workgroup reduction with uniform `maxSlots` bound (`3.5×` fewer barriers), 4-way cooperative block reduction (`wg=256`), and a degree-normalized 1-ring symmetric graph low-pass filter (`iter < 5` on volumetric tets) for clean low-`K` bounce & resting convergence.
+- **Apples-to-apples engine swap**: `DualEngineSolver` extends NeDO's published `NedoSolver` and shares 100% of the mesh, cloth/tet elasticity, VT/EE self-contact & Coulomb friction, BVH broadphase, DAT truncation, and PBR renderer—swapping only the optimizer & gradient/Hessian assembly.
 
 ### Running the WebGPU Demo & Dawn Benchmark
 
@@ -101,6 +101,15 @@ node web/bench_dawn.mjs
 # 4) Redeploy the static web demo to GitHub Pages (orphan `gh-pages` branch)
 ./web/deploy_pages.sh
 ```
+
+### 3-Scene Dawn WebGPU Benchmark (RTX 4070 Ti SUPER, `K = 5` Default)
+
+| Scene | Mesh | Substeps | WebGPU/Dawn `NeDO (GNN)` | WebGPU/Dawn `CB-LBFGS (Ours)` | Speedup |
+|---|---|---:|---:|---:|---:|
+| **Manipulation (T-shirt)** | `3,000` verts, `5,887` tris | 300 | 86.8 FPS (`1.152 ms/sub`) | **143.9 FPS** (`0.695 ms/sub`) | **1.66×** |
+| **Cloth Sphere (3-layer)** | `2,883` verts, `5,400` tris | 1,500 | 272.2 FPS (`0.367 ms/sub`) | **434.6 FPS** (`0.230 ms/sub`) | **1.60×** |
+| **Squishy Ball (`K=5`)** | `2,068` verts, `5,863` tets | 600 | 91.5 FPS (`1.093 ms/sub`) | **141.2 FPS** (`0.708 ms/sub`) | **1.54×** |
+| **Squishy Ball (`K=10`)** | `2,068` verts, `5,863` tets | 600 | 60.5 FPS (`1.652 ms/sub`) | **95.1 FPS** (`1.052 ms/sub`) | **1.57×** |
 
 ### 3-Way Performance Comparison on `ball_2k.nedo` (RTX 4070 Ti SUPER)
 

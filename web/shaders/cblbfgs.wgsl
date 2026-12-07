@@ -112,8 +112,8 @@ struct LbfgsParams {
     gammaMax: f32,
     maxVertDisp: f32,
     maxSlots: u32,
-    _pad1: u32,
-    _pad2: u32,
+    smoothA: f32,
+    smoothB: f32,
 };
 
 struct CbContactNode {
@@ -595,6 +595,101 @@ fn cb_gather_grad_hdiag(@builtin(global_invocation_id) gid: vec3<u32>) {
     cg_hdiag[ho + 3u] = h01;
     cg_hdiag[ho + 4u] = h02;
     cg_hdiag[ho + 5u] = h12;
+}
+
+// =========================================================================
+// 3B. Shell/Cloth Gather Gradient + Contact 3x3 Hessian (7 storage buffers)
+//     (Elastic shear/area/bend isotropic Hessian is pre-folded into staticH!)
+// =========================================================================
+
+@group(0) @binding(0) var<uniform> sg_u: SimUniforms;
+@group(0) @binding(1) var<storage, read> sg_cornerGrad: array<f32>;
+@group(0) @binding(2) var<storage, read> sg_vRowPtr: array<u32>;
+@group(0) @binding(3) var<storage, read> sg_vCorner: array<u32>;
+@group(0) @binding(4) var<storage, read_write> sg_contactHeads: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read> sg_contribs: array<CbContactNode>;
+@group(0) @binding(6) var<storage, read_write> sg_grad: array<f32>;
+@group(0) @binding(7) var<storage, read_write> sg_hdiag: array<f32>;
+
+@compute @workgroup_size(32)
+fn cb_gather_shell_grad_hdiag(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= sg_u.vertexCount) { return; }
+
+    var g = vec3<f32>(0.0);
+    let begin = sg_vRowPtr[i];
+    let end = sg_vRowPtr[i + 1u];
+    for (var idx = begin; idx < end; idx = idx + 1u) {
+        let co = sg_vCorner[idx] * 3u;
+        g.x += sg_cornerGrad[co + 0u];
+        g.y += sg_cornerGrad[co + 1u];
+        g.z += sg_cornerGrad[co + 2u];
+    }
+
+    var h00 = 0.0; var h11 = 0.0; var h22 = 0.0;
+    var h01 = 0.0; var h02 = 0.0; var h12 = 0.0;
+    var link = atomicExchange(&sg_contactHeads[i], 0u);
+    while (link != 0u) {
+        let node = sg_contribs[link - 1u];
+        g.x += node.gx; g.y += node.gy; g.z += node.gz;
+        h00 += node.h00; h11 += node.h11; h22 += node.h22;
+        h01 += node.h01; h02 += node.h02; h12 += node.h12;
+        link = node.next;
+    }
+
+    let vo = i * 3u;
+    sg_grad[vo + 0u] = g.x;
+    sg_grad[vo + 1u] = g.y;
+    sg_grad[vo + 2u] = g.z;
+
+    let ho = i * 6u;
+    sg_hdiag[ho + 0u] = h00;
+    sg_hdiag[ho + 1u] = h11;
+    sg_hdiag[ho + 2u] = h22;
+    sg_hdiag[ho + 3u] = h01;
+    sg_hdiag[ho + 4u] = h02;
+    sg_hdiag[ho + 5u] = h12;
+}
+
+// =========================================================================
+// 3C. Degree-Normalized 1-Ring Symmetric Graph Low-Pass Filter (4 storage buffers)
+//     Boosts smooth bounce/elastic modes & damps high-frequency contact jitter.
+// =========================================================================
+
+@group(0) @binding(0) var<uniform> sm_u: SimUniforms;
+@group(0) @binding(1) var<uniform> sm_p: LbfgsParams;
+@group(0) @binding(2) var<storage, read> sm_src: array<f32>;
+@group(0) @binding(3) var<storage, read> sm_rowPtr: array<u32>;
+@group(0) @binding(4) var<storage, read> sm_colIdx: array<u32>;
+@group(0) @binding(5) var<storage, read_write> sm_dst: array<f32>;
+
+@compute @workgroup_size(64)
+fn cb_smooth_vec3(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= sm_u.vertexCount) { return; }
+    let o = i * 3u;
+    let vi = vec3<f32>(sm_src[o], sm_src[o + 1u], sm_src[o + 2u]);
+    let beg = sm_rowPtr[i];
+    let end = sm_rowPtr[i + 1u];
+    let di = f32(max(end - beg, 1u));
+    var sum = vec3<f32>(0.0);
+    for (var e = beg; e < end; e = e + 1u) {
+        let j = sm_colIdx[e];
+        let dj = f32(max(sm_rowPtr[j + 1u] - sm_rowPtr[j], 1u));
+        let jo = j * 3u;
+        sum += vec3<f32>(sm_src[jo], sm_src[jo + 1u], sm_src[jo + 2u]) * inverseSqrt(di * dj);
+    }
+    var out = sm_p.smoothA * vi + sm_p.smoothB * sum;
+    let mvd = sm_p.maxVertDisp;
+    if (mvd > 0.0) {
+        let u2 = dot(out, out);
+        if (u2 > mvd * mvd) {
+            out *= mvd * inverseSqrt(u2);
+        }
+    }
+    sm_dst[o] = out.x;
+    sm_dst[o + 1u] = out.y;
+    sm_dst[o + 2u] = out.z;
 }
 
 // =========================================================================
