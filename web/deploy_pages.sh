@@ -13,7 +13,7 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 cp -R "${WEB_DIR}/." "${TMP_DIR}/"
-rm -rf "${TMP_DIR}/node_modules" "${TMP_DIR}/bench_dawn.mjs" "${TMP_DIR}/fetch_nedo_assets.sh" "${TMP_DIR}/deploy_pages.sh"
+rm -rf "${TMP_DIR}/experiments" "${TMP_DIR}/node_modules" "${TMP_DIR}/bench_dawn.mjs" "${TMP_DIR}/fetch_nedo_assets.sh" "${TMP_DIR}/deploy_pages.sh"
 touch "${TMP_DIR}/.nojekyll"
 
 REMOTE_URL="$(git -C "${REPO_ROOT}" remote get-url origin)"
