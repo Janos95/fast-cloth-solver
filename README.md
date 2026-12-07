@@ -77,7 +77,7 @@ Official NeDO baseline measured with `nedo.solver.Solver` + `checkpoints/2026-12
 
 ## WebGPU Backend & Live Dual-Engine Demo (`web/`)
 
-- **Live Demo (GitHub Pages)**: **https://janos95.github.io/fast-cloth-solver/** (requires a WebGPU-capable browser such as Chrome, Edge, or Safari)
+- **Live Demo (GitHub Pages)**: **https://janosmeny.com/fast-cloth-solver/** (requires a WebGPU-capable browser such as Chrome, Edge, or Safari)
 
 `web/` adds a portable, fused pure-WGSL **CB-LBFGS (`M = 6`)** WebGPU backend ([`web/shaders/cblbfgs.wgsl`](web/shaders/cblbfgs.wgsl), [`web/engine_bridge.js`](web/engine_bridge.js)) and recreates NeDO's published in-browser Squishy Ball demo ([`web/index.html`](web/index.html)) with a **live engine toggle (`CB-LBFGS (Ours)` ↔ `NeDO (GNN)`)** and an inline **Benchmark Both** button.
 
