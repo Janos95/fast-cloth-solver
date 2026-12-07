@@ -116,6 +116,17 @@ struct LbfgsParams {
     _pad2: u32,
 };
 
+struct TwoLevelParams {
+    V: u32,
+    w: f32,
+    c0: f32,
+    c1: f32,
+    maxVertDisp: f32,
+    volHScale: f32,
+    _p1: u32,
+    _p2: u32,
+};
+
 struct CbContactNode {
     next: u32,
     gx: f32, gy: f32, gz: f32,
@@ -131,15 +142,19 @@ const ST_SI: u32 = 0u;
 const ST_SF: u32 = 16u;
 const ST_COEFFS: u32 = 80u;
 
-// Packed lbfgsVecs (array<f32>, 14 * V * 3 floats):
-//   slot 0      : x_prev  (offset 0 * V)
-//   slot 1      : g_prev  (offset 1 * V)
-//   slots 2..7  : s_buf[0..5] (offset (2 + k) * V)
-//   slots 8..13 : y_buf[0..5] (offset (8 + k) * V)
+// Packed lbfgsVecs (array<f32>, 21 * V * 3 floats):
+//   slot 0      : x_prev     (offset 0 * V)
+//   slot 1      : g_prev     (offset 1 * V)
+//   slots 2..7  : s_buf[0..5]
+//   slots 8..13 : y_buf[0..5]
+//   slot 14     : gTil_prev  (S^p g_prev)
+//   slots 15..20: yTil_buf[0..5] (S^p y_buf)
 const VEC_XPREV: u32 = 0u;
 const VEC_GPREV: u32 = 1u;
 const VEC_SBASE: u32 = 2u;
 const VEC_YBASE: u32 = 8u;
+const VEC_GTIL_PREV: u32 = 14u;
+const VEC_YTIL_BASE: u32 = 15u;
 
 struct Sym3 {
     h00: f32, h11: f32, h22: f32,
@@ -220,12 +235,13 @@ fn frictionGradAndKf(rel: vec3<f32>, n: vec3<f32>, muLoad: f32, eps: f32) -> vec
 // =========================================================================
 
 @group(0) @binding(0) var<uniform> th_u: SimUniforms;
-@group(0) @binding(1) var<storage, read_write> th_scalars: SimScalars;
-@group(0) @binding(2) var<storage, read> th_x: array<f32>;
-@group(0) @binding(3) var<storage, read> th_tets: array<u32>;
-@group(0) @binding(4) var<storage, read> th_dmInv: array<f32>;
-@group(0) @binding(5) var<storage, read> th_tetVol: array<f32>;
-@group(0) @binding(6) var<storage, read_write> th_cornerGH: array<f32>;
+@group(0) @binding(1) var<uniform> th_tl: TwoLevelParams;
+@group(0) @binding(2) var<storage, read_write> th_scalars: SimScalars;
+@group(0) @binding(3) var<storage, read> th_x: array<f32>;
+@group(0) @binding(4) var<storage, read> th_tets: array<u32>;
+@group(0) @binding(5) var<storage, read> th_dmInv: array<f32>;
+@group(0) @binding(6) var<storage, read> th_tetVol: array<f32>;
+@group(0) @binding(7) var<storage, read_write> th_cornerGH: array<f32>;
 
 fn th_readV3(idx: u32) -> vec3<f32> {
     let o = idx * 3u;
@@ -281,7 +297,7 @@ fn cb_tet_grad_hdiag(@builtin(global_invocation_id) gid: vec3<u32>) {
     let gl = h[2];
     let gi = -gj - gk - gl;
 
-    let scale = sqrt(max(vol * th_u.lam, 0.0));
+    let scale = sqrt(max(vol * th_u.lam * th_tl.volHScale, 0.0));
     let vj = (c0 * dm[0].x + c1 * dm[1].x + c2 * dm[2].x) * scale;
     let vk = (c0 * dm[0].y + c1 * dm[1].y + c2 * dm[2].y) * scale;
     let vl = (c0 * dm[0].z + c1 * dm[1].z + c2 * dm[2].z) * scale;
@@ -551,37 +567,154 @@ fn cb_contact_vtee_grad_hdiag(
 }
 
 // =========================================================================
-// 3. Fused Gather Gradient + 3x3 Hessian (7 storage buffers, 1 CSR walk!)
+// 3. Fused Gather + Contact List + Vertex Energy + Body Contact + StaticH
+//    Eliminates 1 full dispatch & 1 full grad+hdiag VRAM round-trip per iter!
+//    8 storage buffers exact: cornerGH, elemCsr, contactHeads, contribs,
+//                             x, stepAux, grad, hdiag
+//    elemCsr: [vRowPtr(V+1), vCorner]
+//    stepAux: [restMassH(5V), cur(3V), inertial(3V), bodyContact(6V)]
 // =========================================================================
 
-@group(0) @binding(0) var<uniform> cg_u: SimUniforms;
-@group(0) @binding(1) var<storage, read> cg_cornerGH: array<f32>;
-@group(0) @binding(2) var<storage, read> cg_vRowPtr: array<u32>;
-@group(0) @binding(3) var<storage, read> cg_vCorner: array<u32>;
-@group(0) @binding(4) var<storage, read_write> cg_contactHeads: array<atomic<u32>>;
-@group(0) @binding(5) var<storage, read> cg_contribs: array<CbContactNode>;
-@group(0) @binding(6) var<storage, read_write> cg_grad: array<f32>;
-@group(0) @binding(7) var<storage, read_write> cg_hdiag: array<f32>;
+@group(0) @binding(0) var<uniform> gv_u: SimUniforms;
+@group(0) @binding(1) var<storage, read> gv_cornerGH: array<f32>;
+@group(0) @binding(2) var<storage, read> gv_elemCsr: array<u32>;
+@group(0) @binding(3) var<storage, read_write> gv_contactHeads: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read> gv_contribs: array<CbContactNode>;
+@group(0) @binding(5) var<storage, read> gv_x: array<f32>;
+@group(0) @binding(6) var<storage, read> gv_stepAux: array<f32>;
+@group(0) @binding(7) var<storage, read_write> gv_grad: array<f32>;
+@group(0) @binding(8) var<storage, read_write> gv_hdiag: array<f32>;
+
+fn finishVertexEnergy(
+    i: u32,
+    gIn: vec3<f32>,
+    h00In: f32, h11In: f32, h22In: f32,
+    h01In: f32, h02In: f32, h12In: f32
+) {
+    let V = gv_u.vertexCount;
+    var g = gIn;
+    var h00 = h00In; var h11 = h11In; var h22 = h22In;
+    var h01 = h01In; var h02 = h02In; var h12 = h12In;
+
+    var link = atomicExchange(&gv_contactHeads[i], 0u);
+    while (link != 0u) {
+        let node = gv_contribs[link - 1u];
+        g.x += node.gx; g.y += node.gy; g.z += node.gz;
+        h00 += node.h00; h11 += node.h11; h22 += node.h22;
+        h01 += node.h01; h02 += node.h02; h12 += node.h12;
+        link = node.next;
+    }
+
+    let o = i * 3u;
+    let xi = vec3<f32>(gv_x[o], gv_x[o + 1u], gv_x[o + 2u]);
+
+    let rmo = i * 5u;
+    let iRest = vec3<f32>(gv_stepAux[rmo], gv_stepAux[rmo + 1u], gv_stepAux[rmo + 2u]);
+    let m = gv_stepAux[rmo + 3u];
+    let staticH = gv_stepAux[rmo + 4u];
+
+    let curOff = 5u * V + o;
+    let cur = vec3<f32>(gv_stepAux[curOff], gv_stepAux[curOff + 1u], gv_stepAux[curOff + 2u]);
+    let inrtOff = 8u * V + o;
+    let inrt = vec3<f32>(gv_stepAux[inrtOff], gv_stepAux[inrtOff + 1u], gv_stepAux[inrtOff + 2u]);
+
+    var iso = staticH + m * gv_u.invDt2;
+    g += (m * gv_u.invDt2) * (xi - inrt);
+    if (gv_u.massDamping > 0.0) {
+        let md = m * gv_u.massDamping / gv_u.dt;
+        g += md * (xi - cur);
+        iso += md;
+    }
+    g.y += gv_u.gravity * m;
+    h00 += iso; h11 += iso; h22 += iso;
+
+    // Body contact (ground box / sphere) normal + Coulomb friction grad & Hessian
+    let bo = 11u * V + i * 6u;
+    let bPt = vec3<f32>(gv_stepAux[bo], gv_stepAux[bo + 1u], gv_stepAux[bo + 2u]);
+    let bN = vec3<f32>(gv_stepAux[bo + 3u], gv_stepAux[bo + 4u], gv_stepAux[bo + 5u]);
+    let gap = dot(xi - bPt, bN);
+    let pen = max(gv_u.bodyRadius - gap, 0.0);
+    if (pen > 0.0) {
+        let load = gv_u.bodyStiffness * (pen / gv_u.bodyRadius) * pen;
+        g -= load * bN;
+        let kn = 2.0 * gv_u.bodyStiffness * (pen / gv_u.bodyRadius);
+
+        var rel = xi - cur;
+        let onSphere = gv_u.sphereRadius > 0.0 && bPt.y > 1.0e-6;
+        if (onSphere && gv_u.sphereTurn != 0.0) {
+            let s = sin(gv_u.sphereTurn);
+            let c = 1.0 - cos(gv_u.sphereTurn);
+            rel -= vec3<f32>(c * bPt.x + s * bPt.z, 0.0, c * bPt.z - s * bPt.x);
+        }
+        let fgk = frictionGradAndKf(rel, bN, gv_u.bodyFriction * load, gv_u.frictionEps);
+        g += fgk.xyz;
+        let kf = fgk.w;
+        let a = kn - kf;
+        h00 += kf + a * bN.x * bN.x;
+        h11 += kf + a * bN.y * bN.y;
+        h22 += kf + a * bN.z * bN.z;
+        h01 += a * bN.x * bN.y;
+        h02 += a * bN.x * bN.z;
+        h12 += a * bN.y * bN.z;
+    }
+
+    // Interactive pull spring grad + isotropic stiffness
+    if (gv_u.grabStiffness > 0.0 && gv_u.grabVertex < V) {
+        let go = gv_u.grabVertex * 5u;
+        let gRest = vec3<f32>(gv_stepAux[go], gv_stepAux[go + 1u], gv_stepAux[go + 2u]);
+        let rDiff = iRest - gRest;
+        let r2 = dot(rDiff, rDiff);
+        let sigma2 = gv_u.grabRadius * gv_u.grabRadius;
+        let sheetSize = max(1u, V / 3u);
+        let sameSheet = gv_u.sphereRadius == 0.0 || i / sheetSize == gv_u.grabVertex / sheetSize;
+        if (sameSheet && r2 < 9.0 * sigma2) {
+            let w = exp(-0.5 * r2 / sigma2);
+            let targetOffset = select(vec3<f32>(0.0), rDiff, gv_u.tetCount > 0u);
+            let pullPt = vec3<f32>(gv_u.grabTargetX, gv_u.grabTargetY, gv_u.grabTargetZ) + targetOffset;
+            let pullDiff = pullPt - xi;
+            let pullDist = length(pullDiff);
+            let maxPullDisp = select(0.22, 0.35, gv_u.tetCount > 0u);
+            let capScale = select(1.0, maxPullDisp / pullDist, pullDist > maxPullDisp);
+            let kw = gv_u.grabStiffness * w * capScale;
+            g -= kw * pullDiff;
+            h00 += kw; h11 += kw; h22 += kw;
+        }
+    }
+
+    gv_grad[o + 0u] = g.x;
+    gv_grad[o + 1u] = g.y;
+    gv_grad[o + 2u] = g.z;
+
+    let ho = i * 6u;
+    gv_hdiag[ho + 0u] = h00;
+    gv_hdiag[ho + 1u] = h11;
+    gv_hdiag[ho + 2u] = h22;
+    gv_hdiag[ho + 3u] = h01;
+    gv_hdiag[ho + 4u] = h02;
+    gv_hdiag[ho + 5u] = h12;
+}
 
 @compute @workgroup_size(32)
-fn cb_gather_grad_hdiag(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cb_gather_ve_tet(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
-    if (i >= cg_u.vertexCount) { return; }
+    let V = gv_u.vertexCount;
+    if (i >= V) { return; }
 
     var g = vec3<f32>(0.0);
     var h00 = 0.0; var h11 = 0.0; var h22 = 0.0;
     var h01 = 0.0; var h02 = 0.0; var h12 = 0.0;
 
-    let begin = cg_vRowPtr[i];
-    let end = cg_vRowPtr[i + 1u];
+    let cOff = V + 1u;
+    let begin = gv_elemCsr[i];
+    let end = gv_elemCsr[i + 1u];
     for (var idx = begin; idx < end; idx = idx + 1u) {
-        let co = cg_vCorner[idx] * 6u;
-        g.x += cg_cornerGH[co + 0u];
-        g.y += cg_cornerGH[co + 1u];
-        g.z += cg_cornerGH[co + 2u];
-        let vx = cg_cornerGH[co + 3u];
-        let vy = cg_cornerGH[co + 4u];
-        let vz = cg_cornerGH[co + 5u];
+        let co = gv_elemCsr[cOff + idx] * 6u;
+        g.x += gv_cornerGH[co + 0u];
+        g.y += gv_cornerGH[co + 1u];
+        g.z += gv_cornerGH[co + 2u];
+        let vx = gv_cornerGH[co + 3u];
+        let vy = gv_cornerGH[co + 4u];
+        let vz = gv_cornerGH[co + 5u];
         h00 += vx * vx;
         h11 += vy * vy;
         h22 += vz * vz;
@@ -589,204 +722,50 @@ fn cb_gather_grad_hdiag(@builtin(global_invocation_id) gid: vec3<u32>) {
         h02 += vx * vz;
         h12 += vy * vz;
     }
-
-    var link = atomicExchange(&cg_contactHeads[i], 0u);
-    while (link != 0u) {
-        let node = cg_contribs[link - 1u];
-        g.x += node.gx; g.y += node.gy; g.z += node.gz;
-        h00 += node.h00; h11 += node.h11; h22 += node.h22;
-        h01 += node.h01; h02 += node.h02; h12 += node.h12;
-        link = node.next;
-    }
-
-    let vo = i * 3u;
-    cg_grad[vo + 0u] = g.x;
-    cg_grad[vo + 1u] = g.y;
-    cg_grad[vo + 2u] = g.z;
-
-    let ho = i * 6u;
-    cg_hdiag[ho + 0u] = h00;
-    cg_hdiag[ho + 1u] = h11;
-    cg_hdiag[ho + 2u] = h22;
-    cg_hdiag[ho + 3u] = h01;
-    cg_hdiag[ho + 4u] = h02;
-    cg_hdiag[ho + 5u] = h12;
+    finishVertexEnergy(i, g, h00, h11, h22, h01, h02, h12);
 }
-
-// =========================================================================
-// 3B. Shell/Cloth Gather Gradient + Contact 3x3 Hessian (7 storage buffers)
-//     (Elastic shear/area/bend isotropic Hessian is pre-folded into staticH!)
-// =========================================================================
-
-@group(0) @binding(0) var<uniform> sg_u: SimUniforms;
-@group(0) @binding(1) var<storage, read> sg_cornerGrad: array<f32>;
-@group(0) @binding(2) var<storage, read> sg_vRowPtr: array<u32>;
-@group(0) @binding(3) var<storage, read> sg_vCorner: array<u32>;
-@group(0) @binding(4) var<storage, read_write> sg_contactHeads: array<atomic<u32>>;
-@group(0) @binding(5) var<storage, read> sg_contribs: array<CbContactNode>;
-@group(0) @binding(6) var<storage, read_write> sg_grad: array<f32>;
-@group(0) @binding(7) var<storage, read_write> sg_hdiag: array<f32>;
 
 @compute @workgroup_size(32)
-fn cb_gather_shell_grad_hdiag(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cb_gather_ve_shell(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
-    if (i >= sg_u.vertexCount) { return; }
+    let V = gv_u.vertexCount;
+    if (i >= V) { return; }
 
     var g = vec3<f32>(0.0);
-    let begin = sg_vRowPtr[i];
-    let end = sg_vRowPtr[i + 1u];
+    let cOff = V + 1u;
+    let begin = gv_elemCsr[i];
+    let end = gv_elemCsr[i + 1u];
     for (var idx = begin; idx < end; idx = idx + 1u) {
-        let co = sg_vCorner[idx] * 3u;
-        g.x += sg_cornerGrad[co + 0u];
-        g.y += sg_cornerGrad[co + 1u];
-        g.z += sg_cornerGrad[co + 2u];
+        let co = gv_elemCsr[cOff + idx] * 3u;
+        g.x += gv_cornerGH[co + 0u];
+        g.y += gv_cornerGH[co + 1u];
+        g.z += gv_cornerGH[co + 2u];
     }
-
-    var h00 = 0.0; var h11 = 0.0; var h22 = 0.0;
-    var h01 = 0.0; var h02 = 0.0; var h12 = 0.0;
-    var link = atomicExchange(&sg_contactHeads[i], 0u);
-    while (link != 0u) {
-        let node = sg_contribs[link - 1u];
-        g.x += node.gx; g.y += node.gy; g.z += node.gz;
-        h00 += node.h00; h11 += node.h11; h22 += node.h22;
-        h01 += node.h01; h02 += node.h02; h12 += node.h12;
-        link = node.next;
-    }
-
-    let vo = i * 3u;
-    sg_grad[vo + 0u] = g.x;
-    sg_grad[vo + 1u] = g.y;
-    sg_grad[vo + 2u] = g.z;
-
-    let ho = i * 6u;
-    sg_hdiag[ho + 0u] = h00;
-    sg_hdiag[ho + 1u] = h11;
-    sg_hdiag[ho + 2u] = h22;
-    sg_hdiag[ho + 3u] = h01;
-    sg_hdiag[ho + 4u] = h02;
-    sg_hdiag[ho + 5u] = h12;
+    finishVertexEnergy(i, g, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
 }
 
 // =========================================================================
-// 4. Fused Vertex Energy + Body Contact + StaticH + RMS Partial (8 storage buffers)
-//    restMassH: 5 floats/vert = [rest.x, rest.y, rest.z, mass, staticH]
+// 4. Diagnostic-Only RMS Partial (only dispatched on HUD readback frames!)
 // =========================================================================
 
-@group(0) @binding(0) var<uniform> ve_u: SimUniforms;
-@group(0) @binding(1) var<storage, read> ve_x: array<f32>;
-@group(0) @binding(2) var<storage, read> ve_inertial: array<f32>;
-@group(0) @binding(3) var<storage, read> ve_cur: array<f32>;
-@group(0) @binding(4) var<storage, read> ve_restMassH: array<f32>;
-@group(0) @binding(5) var<storage, read> ve_bodyContact: array<f32>;
-@group(0) @binding(6) var<storage, read_write> ve_grad: array<f32>;
-@group(0) @binding(7) var<storage, read_write> ve_hdiag: array<f32>;
-@group(0) @binding(8) var<storage, read_write> ve_rmsPartial: array<vec2<f32>>;
+@group(0) @binding(0) var<uniform> rp_u: SimUniforms;
+@group(0) @binding(1) var<storage, read> rp_grad: array<f32>;
+@group(0) @binding(2) var<storage, read_write> rp_rmsPartial: array<vec2<f32>>;
 
 var<workgroup> ve_rmsScratch: array<f32, 64>;
 
 @compute @workgroup_size(64)
-fn cb_vertex_energy_hdiag(
+fn cb_rms_partial(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
     @builtin(workgroup_id) group: vec3<u32>
 ) {
     let i = gid.x;
     var g = vec3<f32>(0.0);
-
-    if (i < ve_u.vertexCount) {
+    if (i < rp_u.vertexCount) {
         let o = i * 3u;
-        let xi = vec3<f32>(ve_x[o], ve_x[o + 1u], ve_x[o + 2u]);
-        let inrt = vec3<f32>(ve_inertial[o], ve_inertial[o + 1u], ve_inertial[o + 2u]);
-        let cur = vec3<f32>(ve_cur[o], ve_cur[o + 1u], ve_cur[o + 2u]);
-
-        let rmo = i * 5u;
-        let iRest = vec3<f32>(ve_restMassH[rmo], ve_restMassH[rmo + 1u], ve_restMassH[rmo + 2u]);
-        let m = ve_restMassH[rmo + 3u];
-        let staticH = ve_restMassH[rmo + 4u];
-
-        var iso = staticH + m * ve_u.invDt2;
-        g = vec3<f32>(ve_grad[o], ve_grad[o + 1u], ve_grad[o + 2u]) + (m * ve_u.invDt2) * (xi - inrt);
-        if (ve_u.massDamping > 0.0) {
-            let md = m * ve_u.massDamping / ve_u.dt;
-            g += md * (xi - cur);
-            iso += md;
-        }
-        g.y += ve_u.gravity * m;
-
-        let ho = i * 6u;
-        var h00 = ve_hdiag[ho + 0u] + iso;
-        var h11 = ve_hdiag[ho + 1u] + iso;
-        var h22 = ve_hdiag[ho + 2u] + iso;
-        var h01 = ve_hdiag[ho + 3u];
-        var h02 = ve_hdiag[ho + 4u];
-        var h12 = ve_hdiag[ho + 5u];
-
-        // Body contact (ground box / sphere) normal + Coulomb friction grad & Hessian
-        let bo = i * 6u;
-        let bPt = vec3<f32>(ve_bodyContact[bo], ve_bodyContact[bo + 1u], ve_bodyContact[bo + 2u]);
-        let bN = vec3<f32>(ve_bodyContact[bo + 3u], ve_bodyContact[bo + 4u], ve_bodyContact[bo + 5u]);
-        let gap = dot(xi - bPt, bN);
-        let pen = max(ve_u.bodyRadius - gap, 0.0);
-        if (pen > 0.0) {
-            let load = ve_u.bodyStiffness * (pen / ve_u.bodyRadius) * pen;
-            g -= load * bN;
-            let kn = 2.0 * ve_u.bodyStiffness * (pen / ve_u.bodyRadius);
-
-            var rel = xi - cur;
-            let onSphere = ve_u.sphereRadius > 0.0 && bPt.y > 1.0e-6;
-            if (onSphere && ve_u.sphereTurn != 0.0) {
-                let s = sin(ve_u.sphereTurn);
-                let c = 1.0 - cos(ve_u.sphereTurn);
-                rel -= vec3<f32>(c * bPt.x + s * bPt.z, 0.0, c * bPt.z - s * bPt.x);
-            }
-            let fgk = frictionGradAndKf(rel, bN, ve_u.bodyFriction * load, ve_u.frictionEps);
-            g += fgk.xyz;
-            let kf = fgk.w;
-            let a = kn - kf;
-            h00 += kf + a * bN.x * bN.x;
-            h11 += kf + a * bN.y * bN.y;
-            h22 += kf + a * bN.z * bN.z;
-            h01 += a * bN.x * bN.y;
-            h02 += a * bN.x * bN.z;
-            h12 += a * bN.y * bN.z;
-        }
-
-        // Interactive pull spring grad + isotropic stiffness
-        if (ve_u.grabStiffness > 0.0 && ve_u.grabVertex < ve_u.vertexCount) {
-            let go = ve_u.grabVertex * 5u;
-            let gRest = vec3<f32>(ve_restMassH[go], ve_restMassH[go + 1u], ve_restMassH[go + 2u]);
-            let rDiff = iRest - gRest;
-            let r2 = dot(rDiff, rDiff);
-            let sigma2 = ve_u.grabRadius * ve_u.grabRadius;
-            let sheetSize = max(1u, ve_u.vertexCount / 3u);
-            let sameSheet = ve_u.sphereRadius == 0.0 || i / sheetSize == ve_u.grabVertex / sheetSize;
-            if (sameSheet && r2 < 9.0 * sigma2) {
-                let w = exp(-0.5 * r2 / sigma2);
-                let targetOffset = select(vec3<f32>(0.0), rDiff, ve_u.tetCount > 0u);
-                let pullPt = vec3<f32>(ve_u.grabTargetX, ve_u.grabTargetY, ve_u.grabTargetZ) + targetOffset;
-                let pullDiff = pullPt - xi;
-                let pullDist = length(pullDiff);
-                let maxPullDisp = select(0.22, 0.35, ve_u.tetCount > 0u);
-                let capScale = select(1.0, maxPullDisp / pullDist, pullDist > maxPullDisp);
-                let kw = ve_u.grabStiffness * w * capScale;
-                g -= kw * pullDiff;
-                h00 += kw; h11 += kw; h22 += kw;
-            }
-        }
-
-        ve_grad[o + 0u] = g.x;
-        ve_grad[o + 1u] = g.y;
-        ve_grad[o + 2u] = g.z;
-
-        ve_hdiag[ho + 0u] = h00;
-        ve_hdiag[ho + 1u] = h11;
-        ve_hdiag[ho + 2u] = h22;
-        ve_hdiag[ho + 3u] = h01;
-        ve_hdiag[ho + 4u] = h02;
-        ve_hdiag[ho + 5u] = h12;
+        g = vec3<f32>(rp_grad[o], rp_grad[o + 1u], rp_grad[o + 2u]);
     }
-
-    // Exact NeDO RMS partial reduction for diagnostics compatibility
     ve_rmsScratch[lane] = max(abs(g.x), max(abs(g.y), abs(g.z)));
     workgroupBarrier();
     for (var k = 32u; k > 0u; k /= 2u) {
@@ -802,77 +781,13 @@ fn cb_vertex_energy_hdiag(
         workgroupBarrier();
     }
     if (lane == 0u) {
-        ve_rmsPartial[group.x] = vec2<f32>(peak, ve_rmsScratch[0]);
+        rp_rmsPartial[group.x] = vec2<f32>(peak, ve_rmsScratch[0]);
     }
 }
 
 // =========================================================================
-// 5. CB-LBFGS Iter-0 Fast Path: Reset State + Save x_prev/g_prev + Apply + DAT Init
-//    (Skips pResetStep, pReduce, and pFinishSolve completely on iter 0! 8 storage buffers)
+// 5. Shared Workgroup Reduction Helpers (12-Lane Batched Tree)
 // =========================================================================
-
-@group(0) @binding(0) var<uniform> i0_u: SimUniforms;
-@group(0) @binding(1) var<uniform> i0_p: LbfgsParams;
-@group(0) @binding(2) var<storage, read_write> i0_scalars: SimScalars;
-@group(0) @binding(3) var<storage, read> i0_cand: array<f32>;
-@group(0) @binding(4) var<storage, read> i0_grad: array<f32>;
-@group(0) @binding(5) var<storage, read> i0_hdiag: array<f32>;
-@group(0) @binding(6) var<storage, read_write> i0_vecs: array<f32>;
-@group(0) @binding(7) var<storage, read_write> i0_state: array<u32>;
-@group(0) @binding(8) var<storage, read_write> i0_disp: array<f32>;
-@group(0) @binding(9) var<storage, read_write> i0_fractions: array<atomic<u32>>;
-
-@compute @workgroup_size(64)
-fn cblbfgs_apply_iter0_dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i == 0u) {
-        atomicStore(&i0_scalars.refreshFlag, 0u);
-        i0_state[ST_SI + 0u] = bitcast<u32>(1i);
-        i0_state[ST_SI + 1u] = bitcast<u32>(0i);
-        i0_state[ST_SI + 8u] = bitcast<u32>(-1i);
-        i0_state[ST_SF + 0u] = bitcast<u32>(1.0f);
-    }
-    let V = i0_u.vertexCount;
-    if (i >= V) { return; }
-
-    let o = i * 3u;
-    let xi = vec3<f32>(i0_cand[o], i0_cand[o + 1u], i0_cand[o + 2u]);
-    let gi = vec3<f32>(i0_grad[o], i0_grad[o + 1u], i0_grad[o + 2u]);
-
-    // Save x_prev (slot 0) and g_prev (slot 1)
-    let po = (VEC_XPREV * V + i) * 3u;
-    i0_vecs[po] = xi.x; i0_vecs[po + 1u] = xi.y; i0_vecs[po + 2u] = xi.z;
-    let go = (VEC_GPREV * V + i) * 3u;
-    i0_vecs[go] = gi.x; i0_vecs[go + 1u] = gi.y; i0_vecs[go + 2u] = gi.z;
-
-    let hi = ld_sym3(&i0_hdiag, i);
-    let inv = inv_sym3(hi);
-    var u = mul_sym3(inv, gi) * (-i0_p.alpha0);
-    let mvd = i0_p.maxVertDisp;
-    if (mvd > 0.0) {
-        let u2 = dot(u, u);
-        if (u2 > mvd * mvd) {
-            u *= mvd * inverseSqrt(u2);
-        }
-    }
-
-    i0_disp[o] = u.x; i0_disp[o + 1u] = u.y; i0_disp[o + 2u] = u.z;
-    atomicStore(&i0_fractions[i], bitcast<u32>(1.0f));
-}
-
-// =========================================================================
-// 6. CB-LBFGS 64-Wide Reduce with 12-Lane Batched Tree & Uniform maxSlots
-//    (6 storage buffers, 3 KB workgroup mem — 3.5x fewer workgroup barriers!)
-// =========================================================================
-
-@group(0) @binding(0) var<uniform> rd_u: SimUniforms;
-@group(0) @binding(1) var<uniform> rd_p: LbfgsParams;
-@group(0) @binding(2) var<storage, read> rd_cand: array<f32>;
-@group(0) @binding(3) var<storage, read> rd_grad: array<f32>;
-@group(0) @binding(4) var<storage, read> rd_hdiag: array<f32>;
-@group(0) @binding(5) var<storage, read> rd_vecs: array<f32>;
-@group(0) @binding(6) var<storage, read> rd_state: array<u32>;
-@group(0) @binding(7) var<storage, read_write> rd_partials: array<f32>;
 
 var<workgroup> rd_r0: array<vec4<f32>, 64>;
 var<workgroup> rd_r1: array<vec4<f32>, 64>;
@@ -922,98 +837,6 @@ fn wg_sum12(lid: u32, v0: vec4<f32>, v1: vec4<f32>, v2: vec4<f32>) -> Red12 {
 fn rd_v3(buf: ptr<storage, array<f32>, read>, idx: u32) -> vec3<f32> {
     let o = idx * 3u;
     return vec3<f32>(buf[o], buf[o + 1u], buf[o + 2u]);
-}
-
-@compute @workgroup_size(64)
-fn cblbfgs_reduce(
-    @builtin(workgroup_id) wgid: vec3<u32>,
-    @builtin(local_invocation_id) lid_v: vec3<u32>
-) {
-    let lid = lid_v.x;
-    let i = wgid.x * 64u + lid;
-    let V = rd_u.vertexCount;
-    let is_valid = i < V;
-    let count = u32(max(bitcast<i32>(rd_state[ST_SI + 1u]), 0));
-    let base = wgid.x * 64u;
-
-    var gi = vec3<f32>(0.0);
-    var sn = vec3<f32>(0.0);
-    var gp = vec3<f32>(0.0);
-    var yn = vec3<f32>(0.0);
-    var pg = vec3<f32>(0.0);
-    var ms = vec3<f32>(0.0);
-    var pyn = vec3<f32>(0.0);
-    var inv = Sym3(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-
-    if (is_valid) {
-        let xi = rd_v3(&rd_cand, i);
-        gi = rd_v3(&rd_grad, i);
-        sn = xi - rd_v3(&rd_vecs, VEC_XPREV * V + i);
-        gp = rd_v3(&rd_vecs, VEC_GPREV * V + i);
-        yn = gi - gp;
-        let hi = ld_sym3(&rd_hdiag, i);
-        inv = inv_sym3(hi);
-        pg = mul_sym3(inv, gi);
-        ms = mul_sym3(hi, sn);
-        pyn = mul_sym3(inv, yn);
-    }
-
-    // Reduce all 7 core dot products in ONE 8-lane barrier tree!
-    let c = wg_sum8(
-        lid,
-        vec4<f32>(dot(sn, yn), dot(sn, ms), dot(yn, pyn), dot(gi, sn)),
-        vec4<f32>(dot(gp, sn), dot(gi, pg), dot(yn, pg), 0.0),
-    );
-    if (lid == 0u) {
-        rd_partials[base + 0u] = c[0].x;
-        rd_partials[base + 1u] = c[0].y;
-        rd_partials[base + 2u] = c[0].z;
-        rd_partials[base + 3u] = c[0].w;
-        rd_partials[base + 4u] = c[1].x;
-        rd_partials[base + 5u] = c[1].y;
-        rd_partials[base + 6u] = c[1].z;
-    }
-
-    if (lid >= 7u && lid < 58u) {
-        rd_partials[base + lid] = 0.0;
-    }
-    workgroupBarrier();
-
-    // Uniform upper bound rd_p.maxSlots = min(iterIndex - 1, 6):
-    // Reduce ALL (6 + a) <= 11 dots for slot `a` in ONE SINGLE 12-lane barrier tree!
-    let maxSlots = rd_p.maxSlots;
-    for (var a = 0u; a < maxSlots; a = a + 1u) {
-        let do_a = is_valid && (a < count);
-        let sa = select(vec3<f32>(0.0), rd_v3(&rd_vecs, (VEC_SBASE + a) * V + i), do_a);
-        let ya = select(vec3<f32>(0.0), rd_v3(&rd_vecs, (VEC_YBASE + a) * V + i), do_a);
-        let pya = select(vec3<f32>(0.0), mul_sym3(inv, ya), do_a);
-
-        let y0 = select(vec3<f32>(0.0), rd_v3(&rd_vecs, (VEC_YBASE + 0u) * V + i), do_a && (0u < a));
-        let y1 = select(vec3<f32>(0.0), rd_v3(&rd_vecs, (VEC_YBASE + 1u) * V + i), do_a && (1u < a));
-        let y2 = select(vec3<f32>(0.0), rd_v3(&rd_vecs, (VEC_YBASE + 2u) * V + i), do_a && (2u < a));
-        let y3 = select(vec3<f32>(0.0), rd_v3(&rd_vecs, (VEC_YBASE + 3u) * V + i), do_a && (3u < a));
-        let y4 = select(vec3<f32>(0.0), rd_v3(&rd_vecs, (VEC_YBASE + 4u) * V + i), do_a && (4u < a));
-
-        let r = wg_sum12(
-            lid,
-            vec4<f32>(dot(sa, yn), dot(sn, ya), dot(ya, pyn), dot(sa, gi)),
-            vec4<f32>(dot(ya, pg), dot(ya, pya), dot(y0, pya), dot(y1, pya)),
-            vec4<f32>(dot(y2, pya), dot(y3, pya), dot(y4, pya), 0.0),
-        );
-        if (lid == 0u && a < count) {
-            rd_partials[base + 7u + a] = r.a.x;
-            rd_partials[base + 13u + a] = r.a.y;
-            rd_partials[base + 19u + a] = r.a.z;
-            rd_partials[base + 25u + a] = r.a.w;
-            rd_partials[base + 31u + a] = r.b.x;
-            rd_partials[base + upper_tri_idx(a, a)] = r.b.y;
-            if (0u < a) { rd_partials[base + upper_tri_idx(0u, a)] = r.b.z; }
-            if (1u < a) { rd_partials[base + upper_tri_idx(1u, a)] = r.b.w; }
-            if (2u < a) { rd_partials[base + upper_tri_idx(2u, a)] = r.c.x; }
-            if (3u < a) { rd_partials[base + upper_tri_idx(3u, a)] = r.c.y; }
-            if (4u < a) { rd_partials[base + upper_tri_idx(4u, a)] = r.c.z; }
-        }
-    }
 }
 
 // =========================================================================
@@ -1210,21 +1033,6 @@ fn cblbfgs_finish_solve(@builtin(local_invocation_id) lid_v: vec3<u32>) {
     }
 }
 
-// =========================================================================
-// 8. CB-LBFGS Apply + Commit History + Init DAT (8 storage buffers exact!)
-// =========================================================================
-
-@group(0) @binding(0) var<uniform> ap_u: SimUniforms;
-@group(0) @binding(1) var<uniform> ap_p: LbfgsParams;
-@group(0) @binding(2) var<storage, read_write> ap_scalars: SimScalars;
-@group(0) @binding(3) var<storage, read> ap_cand: array<f32>;
-@group(0) @binding(4) var<storage, read> ap_grad: array<f32>;
-@group(0) @binding(5) var<storage, read> ap_hdiag: array<f32>;
-@group(0) @binding(6) var<storage, read_write> ap_vecs: array<f32>;
-@group(0) @binding(7) var<storage, read> ap_state: array<u32>;
-@group(0) @binding(8) var<storage, read_write> ap_disp: array<f32>;
-@group(0) @binding(9) var<storage, read_write> ap_fractions: array<atomic<u32>>;
-
 fn ap_ldV3_ro(buf: ptr<storage, array<f32>, read>, idx: u32) -> vec3<f32> {
     let o = idx * 3u;
     return vec3<f32>(buf[o], buf[o + 1u], buf[o + 2u]);
@@ -1242,57 +1050,326 @@ fn ap_stV3(buf: ptr<storage, array<f32>, read_write>, idx: u32, v: vec3<f32>) {
     buf[o + 2u] = v.z;
 }
 
+// =========================================================================
+// 9. Two-Level Additive SPD Graph-Smoothed Preconditioner
+//    M^{-1} = c0 * P^{-1} + c1 * S^p * P^{-1} * S^p
+//    (S v)_i = v_i + sum_{j in N(i), j != i} (w / max(deg_i, deg_j)) * (v_j - v_i)
+//    Strictly SPD for all c0 > 0, c1 >= 0, 0 <= w < 0.5; <= 8 storage buffers/stage!
+// =========================================================================
+
+@group(0) @binding(0) var<uniform> tl_p: TwoLevelParams;
+@group(0) @binding(1) var<storage, read> tl_rowPtr: array<u32>;
+@group(0) @binding(2) var<storage, read> tl_src: array<u32>;
+@group(0) @binding(3) var<storage, read> tl_in: array<f32>;
+@group(0) @binding(4) var<storage, read_write> tl_out: array<f32>;
+
 @compute @workgroup_size(64)
-fn cblbfgs_apply_dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cb_tl_smooth_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
-    if (i == 0u) {
-        atomicStore(&ap_scalars.refreshFlag, 0u);
+    if (i >= tl_p.V) { return; }
+    let o = i * 3u;
+    let vi = vec3<f32>(tl_in[o], tl_in[o + 1u], tl_in[o + 2u]);
+    let w = tl_p.w;
+    if (w <= 0.0) {
+        tl_out[o] = vi.x; tl_out[o + 1u] = vi.y; tl_out[o + 2u] = vi.z;
+        return;
     }
-    let V = ap_u.vertexCount;
-    if (i >= V) { return; }
-
-    let cnt = bitcast<i32>(ap_state[ST_SI + 1u]);
-    let write_slot = bitcast<i32>(ap_state[ST_SI + 8u]);
-    let gamma = bitcast<f32>(ap_state[ST_COEFFS + 12u]);
-    let neg_scale = bitcast<f32>(ap_state[ST_COEFFS + 13u]);
-    let mvd = ap_p.maxVertDisp;
-
-    let xi = ap_ldV3_ro(&ap_cand, i);
-    let gi = ap_ldV3_ro(&ap_grad, i);
-
-    if (write_slot >= 0) {
-        let ws = u32(write_slot);
-        let sn = xi - ap_ldV3_rw(&ap_vecs, VEC_XPREV * V + i);
-        let yn = gi - ap_ldV3_rw(&ap_vecs, VEC_GPREV * V + i);
-        ap_stV3(&ap_vecs, (VEC_SBASE + ws) * V + i, sn);
-        ap_stV3(&ap_vecs, (VEC_YBASE + ws) * V + i, yn);
+    let beg = tl_rowPtr[i];
+    let end = tl_rowPtr[i + 1u];
+    let di = f32(end - beg);
+    var acc = vi;
+    for (var k = beg; k < end; k = k + 1u) {
+        let j = tl_src[k];
+        if (j == i) { continue; }
+        let dj = f32(tl_rowPtr[j + 1u] - tl_rowPtr[j]);
+        let cij = w / max(di, dj);
+        let jo = j * 3u;
+        let vj = vec3<f32>(tl_in[jo], tl_in[jo + 1u], tl_in[jo + 2u]);
+        acc += cij * (vj - vi);
     }
-    ap_stV3(&ap_vecs, VEC_XPREV * V + i, xi);
-    ap_stV3(&ap_vecs, VEC_GPREV * V + i, gi);
+    tl_out[o] = acc.x; tl_out[o + 1u] = acc.y; tl_out[o + 2u] = acc.z;
+}
 
-    var q = gi;
-    var sc = vec3<f32>(0.0);
-    if (cnt > 0) {
-        for (var slot = 0u; slot < 6u; slot = slot + 1u) {
-            let cs = bitcast<f32>(ap_state[ST_COEFFS + slot]);
-            let cy = bitcast<f32>(ap_state[ST_COEFFS + 6u + slot]);
-            if (cs != 0.0 || cy != 0.0) {
-                q += ap_ldV3_rw(&ap_vecs, (VEC_YBASE + slot) * V + i) * cy;
-                sc += ap_ldV3_rw(&ap_vecs, (VEC_SBASE + slot) * V + i) * cs;
-            }
+// Fused final smooth step + combine with local/history disp + trust cap + DAT frac init!
+@group(0) @binding(0) var<uniform> sp_p: TwoLevelParams;
+@group(0) @binding(1) var<storage, read> sp_rowPtr: array<u32>;
+@group(0) @binding(2) var<storage, read> sp_src: array<u32>;
+@group(0) @binding(3) var<storage, read> sp_in: array<f32>;
+@group(0) @binding(4) var<storage, read_write> sp_disp: array<f32>;
+@group(0) @binding(5) var<storage, read_write> sp_frac: array<atomic<u32>>;
+
+@compute @workgroup_size(64)
+fn cb_tl_smooth_post(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= sp_p.V) { return; }
+    let o = i * 3u;
+    let vi = vec3<f32>(sp_in[o], sp_in[o + 1u], sp_in[o + 2u]);
+    var acc = vi;
+    let w = sp_p.w;
+    if (w > 0.0) {
+        let beg = sp_rowPtr[i];
+        let end = sp_rowPtr[i + 1u];
+        let di = f32(end - beg);
+        for (var k = beg; k < end; k = k + 1u) {
+            let j = sp_src[k];
+            if (j == i) { continue; }
+            let dj = f32(sp_rowPtr[j + 1u] - sp_rowPtr[j]);
+            let cij = w / max(di, dj);
+            let jo = j * 3u;
+            let vj = vec3<f32>(sp_in[jo], sp_in[jo + 1u], sp_in[jo + 2u]);
+            acc += cij * (vj - vi);
         }
     }
-
-    let hi = ld_sym3(&ap_hdiag, i);
-    let inv = inv_sym3(hi);
-    var u = (mul_sym3(inv, q) * gamma + sc) * neg_scale;
+    var u = acc + vec3<f32>(sp_disp[o], sp_disp[o + 1u], sp_disp[o + 2u]);
+    let mvd = sp_p.maxVertDisp;
     if (mvd > 0.0) {
         let u2 = dot(u, u);
         if (u2 > mvd * mvd) {
             u *= mvd * inverseSqrt(u2);
         }
     }
+    sp_disp[o] = u.x; sp_disp[o + 1u] = u.y; sp_disp[o + 2u] = u.z;
+    atomicStore(&sp_frac[i], bitcast<u32>(1.0f));
+}
 
-    ap_stV3(&ap_disp, i, u);
-    atomicStore(&ap_fractions[i], bitcast<u32>(1.0f));
+// Iter-0 Pre: zOut = -alpha0 * c1 * P^-1 * gTil; scOut = -alpha0 * c0 * P^-1 * g (8 storage bufs exact!)
+@group(0) @binding(0) var<uniform> e0_u: SimUniforms;
+@group(0) @binding(1) var<uniform> e0_p: LbfgsParams;
+@group(0) @binding(2) var<uniform> e0_tl: TwoLevelParams;
+@group(0) @binding(3) var<storage, read> e0_cand: array<f32>;
+@group(0) @binding(4) var<storage, read> e0_grad: array<f32>;
+@group(0) @binding(5) var<storage, read> e0_gTil: array<f32>;
+@group(0) @binding(6) var<storage, read> e0_hdiag: array<f32>;
+@group(0) @binding(7) var<storage, read_write> e0_vecs: array<f32>;
+@group(0) @binding(8) var<storage, read_write> e0_state: array<u32>;
+@group(0) @binding(9) var<storage, read_write> e0_zOut: array<f32>;
+@group(0) @binding(10) var<storage, read_write> e0_scOut: array<f32>;
+
+@compute @workgroup_size(64)
+fn cb_tl_iter0_pre(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i == 0u) {
+        e0_state[ST_SI + 0u] = bitcast<u32>(1i);
+        e0_state[ST_SI + 1u] = bitcast<u32>(0i);
+        e0_state[ST_SI + 8u] = bitcast<u32>(-1i);
+        e0_state[ST_SF + 0u] = bitcast<u32>(1.0f);
+    }
+    let V = e0_u.vertexCount;
+    if (i >= V) { return; }
+    let o = i * 3u;
+    let xi = vec3<f32>(e0_cand[o], e0_cand[o + 1u], e0_cand[o + 2u]);
+    let gi = vec3<f32>(e0_grad[o], e0_grad[o + 1u], e0_grad[o + 2u]);
+    let gti = vec3<f32>(e0_gTil[o], e0_gTil[o + 1u], e0_gTil[o + 2u]);
+
+    let po = (VEC_XPREV * V + i) * 3u;
+    e0_vecs[po] = xi.x; e0_vecs[po + 1u] = xi.y; e0_vecs[po + 2u] = xi.z;
+    let go = (VEC_GPREV * V + i) * 3u;
+    e0_vecs[go] = gi.x; e0_vecs[go + 1u] = gi.y; e0_vecs[go + 2u] = gi.z;
+    let gto = (VEC_GTIL_PREV * V + i) * 3u;
+    e0_vecs[gto] = gti.x; e0_vecs[gto + 1u] = gti.y; e0_vecs[gto + 2u] = gti.z;
+
+    let inv = inv_sym3(ld_sym3(&e0_hdiag, i));
+    let z = mul_sym3(inv, gti) * (-e0_p.alpha0 * e0_tl.c1);
+    let loc = mul_sym3(inv, gi) * (-e0_p.alpha0 * e0_tl.c0);
+    e0_zOut[o] = z.x; e0_zOut[o + 1u] = z.y; e0_zOut[o + 2u] = z.z;
+    e0_scOut[o] = loc.x; e0_scOut[o + 1u] = loc.y; e0_scOut[o + 2u] = loc.z;
+}
+
+// Reduce using EXACT M^{-1} = c0 * P^{-1} + c1 * S^p * P^{-1} * S^p (7 storage bufs)
+@group(0) @binding(0) var<uniform> er_u: SimUniforms;
+@group(0) @binding(1) var<uniform> er_p: LbfgsParams;
+@group(0) @binding(2) var<uniform> er_tl: TwoLevelParams;
+@group(0) @binding(3) var<storage, read> er_cand: array<f32>;
+@group(0) @binding(4) var<storage, read> er_grad: array<f32>;
+@group(0) @binding(5) var<storage, read> er_gTil: array<f32>;
+@group(0) @binding(6) var<storage, read> er_hdiag: array<f32>;
+@group(0) @binding(7) var<storage, read> er_vecs: array<f32>;
+@group(0) @binding(8) var<storage, read> er_state: array<u32>;
+@group(0) @binding(9) var<storage, read_write> er_partials: array<f32>;
+
+@compute @workgroup_size(64)
+fn cb_tl_reduce(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>
+) {
+    let lid = lid_v.x;
+    let i = wgid.x * 64u + lid;
+    let V = er_u.vertexCount;
+    let is_valid = i < V;
+    let count = u32(max(bitcast<i32>(er_state[ST_SI + 1u]), 0));
+    let base = wgid.x * 64u;
+    let c0 = er_tl.c0;
+    let c1 = er_tl.c1;
+
+    var gi = vec3<f32>(0.0);
+    var gti = vec3<f32>(0.0);
+    var sn = vec3<f32>(0.0);
+    var gp = vec3<f32>(0.0);
+    var yn = vec3<f32>(0.0);
+    var ytn = vec3<f32>(0.0);
+    var pg = vec3<f32>(0.0);
+    var pgt = vec3<f32>(0.0);
+    var ms = vec3<f32>(0.0);
+    var pyn = vec3<f32>(0.0);
+    var pytn = vec3<f32>(0.0);
+    var inv = Sym3(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+    if (is_valid) {
+        let xi = rd_v3(&er_cand, i);
+        gi = rd_v3(&er_grad, i);
+        gti = rd_v3(&er_gTil, i);
+        sn = xi - rd_v3(&er_vecs, VEC_XPREV * V + i);
+        gp = rd_v3(&er_vecs, VEC_GPREV * V + i);
+        yn = gi - gp;
+        ytn = gti - rd_v3(&er_vecs, VEC_GTIL_PREV * V + i);
+        let hi = ld_sym3(&er_hdiag, i);
+        inv = inv_sym3(hi);
+        pg = mul_sym3(inv, gi);
+        pgt = mul_sym3(inv, gti);
+        ms = mul_sym3(hi, sn);
+        pyn = mul_sym3(inv, yn);
+        pytn = mul_sym3(inv, ytn);
+    }
+
+    let yMy = c0 * dot(yn, pyn) + c1 * dot(ytn, pytn);
+    let gMg = c0 * dot(gi, pg) + c1 * dot(gti, pgt);
+    let yMg = c0 * dot(yn, pg) + c1 * dot(ytn, pgt);
+
+    let c = wg_sum8(
+        lid,
+        vec4<f32>(dot(sn, yn), dot(sn, ms), yMy, dot(gi, sn)),
+        vec4<f32>(dot(gp, sn), gMg, yMg, 0.0),
+    );
+    if (lid == 0u) {
+        er_partials[base + 0u] = c[0].x;
+        er_partials[base + 1u] = c[0].y;
+        er_partials[base + 2u] = c[0].z;
+        er_partials[base + 3u] = c[0].w;
+        er_partials[base + 4u] = c[1].x;
+        er_partials[base + 5u] = c[1].y;
+        er_partials[base + 6u] = c[1].z;
+    }
+    if (lid >= 7u && lid < 58u) {
+        er_partials[base + lid] = 0.0;
+    }
+    workgroupBarrier();
+
+    let maxSlots = er_p.maxSlots;
+    for (var a = 0u; a < maxSlots; a = a + 1u) {
+        let do_a = is_valid && (a < count);
+        let sa = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_SBASE + a) * V + i), do_a);
+        let ya = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YBASE + a) * V + i), do_a);
+        let yta = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YTIL_BASE + a) * V + i), do_a);
+        let pya = select(vec3<f32>(0.0), mul_sym3(inv, ya), do_a);
+        let pyta = select(vec3<f32>(0.0), mul_sym3(inv, yta), do_a);
+
+        let y0 = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YBASE + 0u) * V + i), do_a && (0u < a));
+        let y1 = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YBASE + 1u) * V + i), do_a && (1u < a));
+        let y2 = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YBASE + 2u) * V + i), do_a && (2u < a));
+        let y3 = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YBASE + 3u) * V + i), do_a && (3u < a));
+        let y4 = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YBASE + 4u) * V + i), do_a && (4u < a));
+
+        let yt0 = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YTIL_BASE + 0u) * V + i), do_a && (0u < a));
+        let yt1 = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YTIL_BASE + 1u) * V + i), do_a && (1u < a));
+        let yt2 = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YTIL_BASE + 2u) * V + i), do_a && (2u < a));
+        let yt3 = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YTIL_BASE + 3u) * V + i), do_a && (3u < a));
+        let yt4 = select(vec3<f32>(0.0), rd_v3(&er_vecs, (VEC_YTIL_BASE + 4u) * V + i), do_a && (4u < a));
+
+        let r = wg_sum12(
+            lid,
+            vec4<f32>(
+                dot(sa, yn),
+                dot(sn, ya),
+                c0 * dot(ya, pyn) + c1 * dot(yta, pytn),
+                dot(sa, gi),
+            ),
+            vec4<f32>(
+                c0 * dot(ya, pg) + c1 * dot(yta, pgt),
+                c0 * dot(ya, pya) + c1 * dot(yta, pyta),
+                c0 * dot(y0, pya) + c1 * dot(yt0, pyta),
+                c0 * dot(y1, pya) + c1 * dot(yt1, pyta),
+            ),
+            vec4<f32>(
+                c0 * dot(y2, pya) + c1 * dot(yt2, pyta),
+                c0 * dot(y3, pya) + c1 * dot(yt3, pyta),
+                c0 * dot(y4, pya) + c1 * dot(yt4, pyta),
+                0.0,
+            ),
+        );
+        if (lid == 0u && a < count) {
+            er_partials[base + 7u + a] = r.a.x;
+            er_partials[base + 13u + a] = r.a.y;
+            er_partials[base + 19u + a] = r.a.z;
+            er_partials[base + 25u + a] = r.a.w;
+            er_partials[base + 31u + a] = r.b.x;
+            er_partials[base + upper_tri_idx(a, a)] = r.b.y;
+            if (0u < a) { er_partials[base + upper_tri_idx(0u, a)] = r.b.z; }
+            if (1u < a) { er_partials[base + upper_tri_idx(1u, a)] = r.b.w; }
+            if (2u < a) { er_partials[base + upper_tri_idx(2u, a)] = r.c.x; }
+            if (3u < a) { er_partials[base + upper_tri_idx(3u, a)] = r.c.y; }
+            if (4u < a) { er_partials[base + upper_tri_idx(4u, a)] = r.c.z; }
+        }
+    }
+}
+
+// Apply Pre: zOut = (c1 * P^-1 * qTil) * (gamma * neg_scale); scOut = (c0 * P^-1 * q * gamma + sc) * neg_scale (8 storage bufs exact!)
+@group(0) @binding(0) var<uniform> ea_u: SimUniforms;
+@group(0) @binding(1) var<uniform> ea_tl: TwoLevelParams;
+@group(0) @binding(2) var<storage, read> ea_cand: array<f32>;
+@group(0) @binding(3) var<storage, read> ea_grad: array<f32>;
+@group(0) @binding(4) var<storage, read> ea_gTil: array<f32>;
+@group(0) @binding(5) var<storage, read> ea_hdiag: array<f32>;
+@group(0) @binding(6) var<storage, read_write> ea_vecs: array<f32>;
+@group(0) @binding(7) var<storage, read> ea_state: array<u32>;
+@group(0) @binding(8) var<storage, read_write> ea_zOut: array<f32>;
+@group(0) @binding(9) var<storage, read_write> ea_scOut: array<f32>;
+
+@compute @workgroup_size(64)
+fn cb_tl_apply_pre(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let V = ea_u.vertexCount;
+    if (i >= V) { return; }
+
+    let cnt = bitcast<i32>(ea_state[ST_SI + 1u]);
+    let write_slot = bitcast<i32>(ea_state[ST_SI + 8u]);
+    let gamma = bitcast<f32>(ea_state[ST_COEFFS + 12u]);
+    let neg_scale = bitcast<f32>(ea_state[ST_COEFFS + 13u]);
+
+    let xi = ap_ldV3_ro(&ea_cand, i);
+    let gi = ap_ldV3_ro(&ea_grad, i);
+    let gti = ap_ldV3_ro(&ea_gTil, i);
+
+    if (write_slot >= 0) {
+        let ws = u32(write_slot);
+        let sn = xi - ap_ldV3_rw(&ea_vecs, VEC_XPREV * V + i);
+        let yn = gi - ap_ldV3_rw(&ea_vecs, VEC_GPREV * V + i);
+        let ytn = gti - ap_ldV3_rw(&ea_vecs, VEC_GTIL_PREV * V + i);
+        ap_stV3(&ea_vecs, (VEC_SBASE + ws) * V + i, sn);
+        ap_stV3(&ea_vecs, (VEC_YBASE + ws) * V + i, yn);
+        ap_stV3(&ea_vecs, (VEC_YTIL_BASE + ws) * V + i, ytn);
+    }
+    ap_stV3(&ea_vecs, VEC_XPREV * V + i, xi);
+    ap_stV3(&ea_vecs, VEC_GPREV * V + i, gi);
+    ap_stV3(&ea_vecs, VEC_GTIL_PREV * V + i, gti);
+
+    var q = gi;
+    var qTil = gti;
+    var sc = vec3<f32>(0.0);
+    if (cnt > 0) {
+        for (var slot = 0u; slot < 6u; slot = slot + 1u) {
+            let cs = bitcast<f32>(ea_state[ST_COEFFS + slot]);
+            let cy = bitcast<f32>(ea_state[ST_COEFFS + 6u + slot]);
+            if (cs != 0.0 || cy != 0.0) {
+                q += ap_ldV3_rw(&ea_vecs, (VEC_YBASE + slot) * V + i) * cy;
+                qTil += ap_ldV3_rw(&ea_vecs, (VEC_YTIL_BASE + slot) * V + i) * cy;
+                sc += ap_ldV3_rw(&ea_vecs, (VEC_SBASE + slot) * V + i) * cs;
+            }
+        }
+    }
+
+    let inv = inv_sym3(ld_sym3(&ea_hdiag, i));
+    let z = mul_sym3(inv, qTil) * (ea_tl.c1 * gamma * neg_scale);
+    let locAndSc = (mul_sym3(inv, q) * (ea_tl.c0 * gamma) + sc) * neg_scale;
+    ap_stV3(&ea_zOut, i, z);
+    ap_stV3(&ea_scOut, i, locAndSc);
 }

@@ -1,9 +1,9 @@
 // =========================================================================
 // DualEngineSolver: swaps cleanly between our full CUDA-architecture pure-WGSL
-// solver (CB-LBFGS M=6 + 16^3 counting-sort spatial hash + GPU SE(3) rigid
-// recentering + two-level narrowband + undirected EE + exact DAT) and NeDO's
-// published WebGPU GNN backend across ALL 3 scenes (Manipulation T-shirt,
-// Layered Cloth Sphere, Volumetric Squishy Ball).
+// solver (Two-Level Additive SPD Preconditioned CB-LBFGS M=6 + 16^3 spatial
+// hash + incremental GPU SE(3) rigid recentering + two-level narrowband +
+// undirected EE + exact DAT + fused gather/vertex-energy) and NeDO's published
+// WebGPU GNN backend across ALL 3 scenes.
 // =========================================================================
 
 import { DEFAULT_SIM_PARAMS, NedoSolver } from "./vendor/nedo_solver.js";
@@ -51,34 +51,40 @@ async function getCblbfgsPipelines(device) {
             const [
                 pTetGradHdiag,
                 pContactVTEEGradHdiag,
-                pGatherGradHdiag,
-                pGatherShellGradHdiag,
-                pVertexEnergyHdiag,
-                pApplyIter0,
-                pReduce,
+                pGatherVeTet,
+                pGatherVeShell,
+                pRmsPartial,
                 pFinishSolve,
-                pApplyDatInit,
+                pTlSmooth,
+                pTlSmoothPost,
+                pTlIter0Pre,
+                pTlReduce,
+                pTlApplyPre,
             ] = await Promise.all([
                 mk("cb_tet_grad_hdiag"),
                 mk("cb_contact_vtee_grad_hdiag"),
-                mk("cb_gather_grad_hdiag"),
-                mk("cb_gather_shell_grad_hdiag"),
-                mk("cb_vertex_energy_hdiag"),
-                mk("cblbfgs_apply_iter0_dat_init"),
-                mk("cblbfgs_reduce"),
+                mk("cb_gather_ve_tet"),
+                mk("cb_gather_ve_shell"),
+                mk("cb_rms_partial"),
                 mk("cblbfgs_finish_solve"),
-                mk("cblbfgs_apply_dat_init"),
+                mk("cb_tl_smooth_step"),
+                mk("cb_tl_smooth_post"),
+                mk("cb_tl_iter0_pre"),
+                mk("cb_tl_reduce"),
+                mk("cb_tl_apply_pre"),
             ]);
             return {
                 pTetGradHdiag,
                 pContactVTEEGradHdiag,
-                pGatherGradHdiag,
-                pGatherShellGradHdiag,
-                pVertexEnergyHdiag,
-                pApplyIter0,
-                pReduce,
+                pGatherVeTet,
+                pGatherVeShell,
+                pRmsPartial,
                 pFinishSolve,
-                pApplyDatInit,
+                pTlSmooth,
+                pTlSmoothPost,
+                pTlIter0Pre,
+                pTlReduce,
+                pTlApplyPre,
             };
         })();
         cblbfgsPipelineCache.set(device, cached);
@@ -108,8 +114,8 @@ async function getBroadphasePipelines(device) {
             const RO = "read-only-storage";
             const RW = "storage";
 
-            const bglSe3 = mkBGL("bp_bgl_se3", [U, RO, RO, RW, RW, RW]);
-            const bglSe3Ind = mkBGL("bp_bgl_se3_ind", [U, RO, RO, RW, RW, RW, RW]);
+            const bglSe3 = mkBGL("bp_bgl_se3", [U, RO, RO, RO, RW, RW, RW, RW]);
+            const bglSe3Ind = mkBGL("bp_bgl_se3_ind", [U, RW, RW]);
             const bglHash = mkBGL("bp_bgl_hash", [U, RO, RO, RW, RW, RW, RW]);
             const bglQuery = mkBGL("bp_bgl_query", [U, RO, RO, RO, RO, RW, RW]);
             const bglNb = mkBGL("bp_bgl_nb", [U, RO, RO, RO, RW, RW, RW]);
@@ -203,8 +209,6 @@ async function getBroadphasePipelines(device) {
 
 // -------------------------------------------------------------------------
 // Host CSR Contact Filter Builder (exact match to benchmarks/scenes.hpp!)
-// Precomputes topological (rings-1)-hop exclusions + rest_exclusion_radius
-// into sorted CSR tables so GPU spatial hash never touches rest positions.
 // -------------------------------------------------------------------------
 function ptTriDistSq(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz) {
     const abx = bx - ax, aby = by - ay, abz = bz - az;
@@ -329,7 +333,6 @@ function buildContactFilters(mesh, rings, restExclRadius) {
             near[v] = list;
         }
 
-        // VT exclusions: faces touching any vertex in near[v] (skip faces containing v, checked inline)
         for (let v = 0; v < V; v++) {
             const list = near[v];
             if (!list) continue;
@@ -343,7 +346,6 @@ function buildContactFilters(mesh, rings, restExclRadius) {
                 }
             }
         }
-        // EE exclusions: undirected (eLo < eHi) where endpoints are within `hops`
         for (let e = 0; e < E; e++) {
             const a = edges[e * 2], b = edges[e * 2 + 1];
             const row = eeRows[e];
@@ -364,7 +366,6 @@ function buildContactFilters(mesh, rings, restExclRadius) {
         }
     }
 
-    // Rest-pose proximity exclusions (used by ball_2k: restExclRadius = 0.0025)
     if (restExclRadius > 0 && F > 0 && E > 0) {
         const r = restExclRadius;
         const r2 = r * r;
@@ -502,11 +503,9 @@ const BP_IND_HASH_PREP  = 0;
 const BP_IND_HASH_PRIM  = 16;
 const BP_IND_PREFIX_2   = 32;
 const BP_IND_QUERY_VTEE = 48;
-const BP_IND_HASH_1     = 64;
 const BP_IND_NB_PREP    = 80;
 const BP_IND_NB_AABBS   = 96;
 const BP_IND_NB_VTEE    = 112;
-const BP_IND_NB_1       = 128;
 const BP_IND_GRAD_VTEE  = 144;
 const BP_IND_DAT_VTEE   = 160;
 const BP_IND_SE3_V      = 176;
@@ -538,7 +537,16 @@ export class DualEngineSolver extends NedoSolver {
         this.isShell = "shell" in mesh;
         this.engine = globalThis.__FAST_CLOTH_DEFAULT_ENGINE || "cblbfgs";
         this.useSe3 = true;
-        this.extraPredPasses = this.isShell ? 1 : 5;
+        this._bpNeedsInit = true;
+
+        // Generic Two-Level Additive SPD Preconditioner config (strictly SPD, w < 0.5)
+        this.tlConfig = {
+            p: 2,
+            w: 0.45,
+            c0: 0.20,
+            c1: 0.80,
+            volHScale: 0.35, // Opus's volumetric Hessian discount for near-isochoric tet conditioning
+        };
 
         const V = mesh.vertexCount;
         const T = mesh.tetCount;
@@ -551,7 +559,7 @@ export class DualEngineSolver extends NedoSolver {
 
         this.wgVerts32 = Math.ceil(V / 32);
 
-        // Compute median surface edge length for maxVertDisp trust cap
+        // Compute median & max surface edge length (for maxVertDisp cap + auto queryRadius)
         const edges = mesh.surfaceEdgesGlobal;
         const rest = mesh.restPositions;
         const elens = new Float32Array(E);
@@ -562,9 +570,12 @@ export class DualEngineSolver extends NedoSolver {
         }
         elens.sort();
         const medEdge = elens.length > 0 ? elens[elens.length >> 1] : 0.01;
-        const maxVertDisp = Math.max(2.0 * medEdge, 0.02);
+        this.restMaxEdge = elens.length > 0 ? elens[elens.length - 1] : 0.02;
+        this.maxVertDisp = Math.max(2.0 * medEdge, 0.02);
 
         // Pre-allocate 7 tiny LbfgsParams uniform buffers (maxSlots = 0..6)
+        // Generic step-size safety: gammaMax = 4.0 on shells (prevents resting spikes), 12.0 on tets
+        this.cbGammaMax = this.isShell ? 4.0 : 12.0;
         this.cbParamsBufs = [];
         for (let ms = 0; ms <= 6; ms++) {
             const ab = new ArrayBuffer(32);
@@ -573,8 +584,8 @@ export class DualEngineSolver extends NedoSolver {
             u32[0] = this.wgVerts64;
             f32[1] = 0.85;
             f32[2] = 2.0;
-            f32[3] = 8.0;
-            f32[4] = maxVertDisp;
+            f32[3] = this.cbGammaMax;
+            f32[4] = this.maxVertDisp;
             u32[5] = ms;
             this.cbParamsBufs.push(
                 track(makeBuf(device, 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, `cbParams_${ms}`, ab))
@@ -582,14 +593,28 @@ export class DualEngineSolver extends NedoSolver {
         }
         this.cbParamsBuf = this.cbParamsBufs[6];
 
+        this.cbTlParamsBuf = track(makeBuf(device, 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, "cbTlParams"));
         this.cbStateBuf = track(makeBuf(device, 128 * 4, RW, "cbState"));
-        this.cbVecsBuf = track(makeBuf(device, 14 * V * 12, RW, "cbVecs"));
+        // 21 slots * 3V floats: xprev, gprev, s[0..5], y[0..5], gTilPrev, yTil[0..5]
+        this.cbVecsBuf = track(makeBuf(device, 21 * V * 12, RW, "cbVecs"));
+        this.cbTlBufA = track(makeBuf(device, V * 12, RW, "cbTlBufA"));
+        this.cbTlBufB = track(makeBuf(device, V * 12, RW, "cbTlBufB"));
         this.cbPartialsBuf = track(makeBuf(device, this.wgVerts64 * 64 * 4, RW, "cbPartials"));
         this.cbHdiagBuf = track(makeBuf(device, V * 24, RW, "cbHdiag"));
         this.cbCornerGHBuf = track(makeBuf(device, Math.max(1, T) * 96, RW, "cbCornerGH"));
         this.cbContribsBuf = track(makeBuf(device, MAX_CONTRIBS * 40, GPUBufferUsage.STORAGE, "cbContribs"));
+
+        // Packed element CSR ([vRowPtr(V+1), vCorner]) + stepAux ([restMassH(5V), cur(3V), inertial(3V), bodyContact(6V)])
+        // Enables fused Gather + Vertex Energy + Body Contact in ONE pass within 8 storage buffers!
+        const elemRowPtr = this.isShell ? mesh.shell.rowPtr : mesh.vTetRowPtr;
+        const elemCorners = this.isShell ? mesh.shell.corners : mesh.vTetCorner;
+        const elemCsrArr = new Uint32Array(elemRowPtr.length + elemCorners.length);
+        elemCsrArr.set(elemRowPtr, 0);
+        elemCsrArr.set(elemCorners, elemRowPtr.length);
+        this.cbElemCsrBuf = track(makeBuf(device, elemCsrArr.byteLength, RO, "cbElemCsr", elemCsrArr));
+
         this.cbRestMassHData = new Float32Array(V * 5);
-        this.cbRestMassHBuf = track(makeBuf(device, V * 20, RO, "cbRestMassH"));
+        this.cbStepAuxBuf = track(makeBuf(device, 17 * V * 4, RW, "cbStepAux"));
         this._cbLastStaticKey = "";
 
         // -----------------------------------------------------------------
@@ -672,7 +697,7 @@ export class DualEngineSolver extends NedoSolver {
         this.bpPairsBuf = track(makeBuf(device, pairsTotalU32 * 4, RW, "bpPairs"));
 
         this._bpZeroMeta = new Uint32Array(128);
-        this._bpZeroCounts = new Uint32Array(8192); // H_F_COUNTS + H_E_COUNTS
+        this._bpZeroCounts = new Uint32Array(8192);
 
         const mkBG = (pipe, entries) =>
             device.createBindGroup({
@@ -685,23 +710,21 @@ export class DualEngineSolver extends NedoSolver {
                 entries: entries.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
             });
 
-        // Broadphase bind groups (explicit shared layouts -> zero indirect-buffer aliasing!)
+        // Broadphase bind groups
         this.bgBpSe3 = mkBGL(bpPipes.bglSe3, [
             [0, this.bpUniformBuf],
             [1, this.posBuf],
             [2, this.inertialBuf],
-            [3, this.candidateBuf],
-            [4, this.bpRefBuf],
-            [5, this.bpMetaBuf],
+            [3, this.bodyContactBuf],
+            [4, this.candidateBuf],
+            [5, this.bpRefBuf],
+            [6, this.bpMetaBuf],
+            [7, this.cbStepAuxBuf],
         ]);
         this.bgBpSe3Ind = mkBGL(bpPipes.bglSe3Ind, [
             [0, this.bpUniformBuf],
-            [1, this.posBuf],
-            [2, this.inertialBuf],
-            [3, this.candidateBuf],
-            [4, this.bpRefBuf],
-            [5, this.bpMetaBuf],
-            [6, this.bpIndirectBuf],
+            [1, this.bpMetaBuf],
+            [2, this.bpIndirectBuf],
         ]);
         this.bgBpHash = mkBGL(bpPipes.bglHash, [
             [0, this.bpUniformBuf],
@@ -773,37 +796,40 @@ export class DualEngineSolver extends NedoSolver {
             [6, this.bpMetaBuf],
         ]);
 
-        // Fused Gradient + 3x3 Hessian bind groups
+        // Fused Gradient + 3x3 Hessian + Vertex Energy bind groups (3 passes total!)
         if (!this.isShell) {
             this.bgCbTetGH = mkBG(cbPipes.pTetGradHdiag, [
                 [0, this.uniformBuf],
-                [1, this.scalarsBuf],
-                [2, this.candidateBuf],
-                [3, this.elementIndicesBuf],
-                [4, this.inverseRestBuf],
-                [5, this.elementWeightsBuf],
-                [6, this.cbCornerGHBuf],
+                [1, this.cbTlParamsBuf],
+                [2, this.scalarsBuf],
+                [3, this.candidateBuf],
+                [4, this.elementIndicesBuf],
+                [5, this.inverseRestBuf],
+                [6, this.elementWeightsBuf],
+                [7, this.cbCornerGHBuf],
             ]);
-            this.bgCbGatherGH = mkBG(cbPipes.pGatherGradHdiag, [
+            this.bgCbGatherVe = mkBG(cbPipes.pGatherVeTet, [
                 [0, this.uniformBuf],
                 [1, this.cbCornerGHBuf],
-                [2, this.elementRowPtrBuf],
-                [3, this.elementCornersBuf],
-                [4, this.contactHeadsBuf],
-                [5, this.cbContribsBuf],
-                [6, this.gradBuf],
-                [7, this.cbHdiagBuf],
+                [2, this.cbElemCsrBuf],
+                [3, this.contactHeadsBuf],
+                [4, this.cbContribsBuf],
+                [5, this.candidateBuf],
+                [6, this.cbStepAuxBuf],
+                [7, this.gradBuf],
+                [8, this.cbHdiagBuf],
             ]);
         } else {
-            this.bgCbGatherShellGH = mkBG(cbPipes.pGatherShellGradHdiag, [
+            this.bgCbGatherVe = mkBG(cbPipes.pGatherVeShell, [
                 [0, this.uniformBuf],
                 [1, this.cornerGradBuf],
-                [2, this.elementRowPtrBuf],
-                [3, this.elementCornersBuf],
-                [4, this.contactHeadsBuf],
-                [5, this.cbContribsBuf],
-                [6, this.gradBuf],
-                [7, this.cbHdiagBuf],
+                [2, this.cbElemCsrBuf],
+                [3, this.contactHeadsBuf],
+                [4, this.cbContribsBuf],
+                [5, this.candidateBuf],
+                [6, this.cbStepAuxBuf],
+                [7, this.gradBuf],
+                [8, this.cbHdiagBuf],
             ]);
         }
 
@@ -819,41 +845,54 @@ export class DualEngineSolver extends NedoSolver {
             [8, this.contactHeadsBuf],
             [9, this.cbContribsBuf],
         ]);
-        this.bgCbVertexEnergyH = mkBG(cbPipes.pVertexEnergyHdiag, [
+        this.bgCbRmsPartial = mkBG(cbPipes.pRmsPartial, [
             [0, this.uniformBuf],
-            [1, this.candidateBuf],
-            [2, this.inertialBuf],
-            [3, this.posBuf],
-            [4, this.cbRestMassHBuf],
-            [5, this.bodyContactBuf],
-            [6, this.gradBuf],
-            [7, this.cbHdiagBuf],
-            [8, this.rmsPartialBuf],
+            [1, this.gradBuf],
+            [2, this.rmsPartialBuf],
         ]);
 
-        // L-BFGS bind groups
-        this.bgCbApplyIter0 = mkBG(cbPipes.pApplyIter0, [
+        // Two-Level Additive SPD Preconditioned CB-LBFGS bind groups
+        this.bgTlSmoothGradToA = mkBG(cbPipes.pTlSmooth, [
+            [0, this.cbTlParamsBuf], [1, this.graphRowPtrBuf], [2, this.graphSrcBuf], [3, this.gradBuf], [4, this.cbTlBufA],
+        ]);
+        this.bgTlSmoothGradToB = mkBG(cbPipes.pTlSmooth, [
+            [0, this.cbTlParamsBuf], [1, this.graphRowPtrBuf], [2, this.graphSrcBuf], [3, this.gradBuf], [4, this.cbTlBufB],
+        ]);
+        this.bgTlSmoothAToB = mkBG(cbPipes.pTlSmooth, [
+            [0, this.cbTlParamsBuf], [1, this.graphRowPtrBuf], [2, this.graphSrcBuf], [3, this.cbTlBufA], [4, this.cbTlBufB],
+        ]);
+        this.bgTlSmoothPostA = mkBG(cbPipes.pTlSmoothPost, [
+            [0, this.cbTlParamsBuf], [1, this.graphRowPtrBuf], [2, this.graphSrcBuf], [3, this.cbTlBufA], [4, this.displacementBuf], [5, this.fractionsBuf],
+        ]);
+        this.bgTlSmoothPostB = mkBG(cbPipes.pTlSmoothPost, [
+            [0, this.cbTlParamsBuf], [1, this.graphRowPtrBuf], [2, this.graphSrcBuf], [3, this.cbTlBufB], [4, this.displacementBuf], [5, this.fractionsBuf],
+        ]);
+
+        this.bgTlIter0Pre = mkBG(cbPipes.pTlIter0Pre, [
             [0, this.uniformBuf],
             [1, this.cbParamsBuf],
-            [2, this.scalarsBuf],
+            [2, this.cbTlParamsBuf],
             [3, this.candidateBuf],
             [4, this.gradBuf],
-            [5, this.cbHdiagBuf],
-            [6, this.cbVecsBuf],
-            [7, this.cbStateBuf],
-            [8, this.displacementBuf],
-            [9, this.fractionsBuf],
+            [5, this.cbTlBufB],
+            [6, this.cbHdiagBuf],
+            [7, this.cbVecsBuf],
+            [8, this.cbStateBuf],
+            [9, this.cbTlBufA],
+            [10, this.displacementBuf],
         ]);
-        this.bgCbReduceSlots = this.cbParamsBufs.map((pBuf) =>
-            mkBG(cbPipes.pReduce, [
+        this.bgTlReduceSlots = this.cbParamsBufs.map((pBuf) =>
+            mkBG(cbPipes.pTlReduce, [
                 [0, this.uniformBuf],
                 [1, pBuf],
-                [2, this.candidateBuf],
-                [3, this.gradBuf],
-                [4, this.cbHdiagBuf],
-                [5, this.cbVecsBuf],
-                [6, this.cbStateBuf],
-                [7, this.cbPartialsBuf],
+                [2, this.cbTlParamsBuf],
+                [3, this.candidateBuf],
+                [4, this.gradBuf],
+                [5, this.cbTlBufB],
+                [6, this.cbHdiagBuf],
+                [7, this.cbVecsBuf],
+                [8, this.cbStateBuf],
+                [9, this.cbPartialsBuf],
             ])
         );
         this.bgCbFinishSolve = mkBG(cbPipes.pFinishSolve, [
@@ -861,22 +900,37 @@ export class DualEngineSolver extends NedoSolver {
             [1, this.cbPartialsBuf],
             [2, this.cbStateBuf],
         ]);
-        this.bgCbApply = mkBG(cbPipes.pApplyDatInit, [
+        this.bgTlApplyPre = mkBG(cbPipes.pTlApplyPre, [
             [0, this.uniformBuf],
-            [1, this.cbParamsBuf],
-            [2, this.scalarsBuf],
-            [3, this.candidateBuf],
-            [4, this.gradBuf],
+            [1, this.cbTlParamsBuf],
+            [2, this.candidateBuf],
+            [3, this.gradBuf],
+            [4, this.cbTlBufB],
             [5, this.cbHdiagBuf],
             [6, this.cbVecsBuf],
             [7, this.cbStateBuf],
-            [8, this.displacementBuf],
-            [9, this.fractionsBuf],
+            [8, this.cbTlBufA],
+            [9, this.displacementBuf],
         ]);
 
         this._uploadStaticH();
+        this._uploadTlParams();
         this._uploadBpUniforms();
         this._resetBroadphaseState();
+    }
+
+    _uploadTlParams() {
+        if (!this.cbTlParamsBuf) return;
+        const ab = new ArrayBuffer(32);
+        const u32 = new Uint32Array(ab);
+        const f32 = new Float32Array(ab);
+        u32[0] = this.mesh.vertexCount;
+        f32[1] = this.tlConfig.w;
+        f32[2] = this.tlConfig.c0;
+        f32[3] = this.tlConfig.c1;
+        f32[4] = this.maxVertDisp;
+        f32[5] = this.tlConfig.volHScale;
+        this.device.queue.writeBuffer(this.cbTlParamsBuf, 0, ab);
     }
 
     _uploadBpUniforms() {
@@ -884,16 +938,21 @@ export class DualEngineSolver extends NedoSolver {
         const L = this.bpLayoutInfo;
         const u32 = new Uint32Array(this.bpUniformAB);
         const f32 = new Float32Array(this.bpUniformAB);
-        // Pull exact physics radii from NedoSolver's uniformF32!
-        const clothRadius = this.uniformF32[16];
-        const queryRadius = this.uniformF32[20];
-        const datGamma = this.uniformF32[22];
-        const datRadius = this.uniformF32[23];
-        const edgeEps = this.uniformF32[24];
 
+        const clothRadius = this.uniformF32[16];
+        const baseQueryRadius = this.uniformF32[20];
+        const datGamma = this.uniformF32[22];
+        const edgeEps = this.uniformF32[24];
         const dt = this.uniformF32[8];
         const gravity = this.uniformF32[10];
         const gravDisp = gravity * dt * dt;
+
+        // Generic spatial-hash invariant: since cellE = queryRadius + maxEdge, raising a tiny
+        // queryRadius up to 0.28 * restMaxEdge barely affects hash cells while nearly doubling datRadius!
+        const queryRadius = Math.max(baseQueryRadius, 0.28 * this.restMaxEdge);
+        const datRadius = 0.5 * datGamma * queryRadius;
+        this.extraPredPasses = Math.max(1, Math.min(4, Math.ceil(0.011 / Math.max(datRadius, 0.001)) - 1));
+
         u32[0] = L.V; u32[1] = L.F; u32[2] = L.E; u32[3] = L.SV;
         u32[4] = L.maxOuterVt; u32[5] = L.maxOuterEe; u32[6] = L.maxSubVt; u32[7] = L.maxSubEe;
         f32[8] = queryRadius; f32[9] = clothRadius; f32[10] = datGamma; f32[11] = datRadius;
@@ -908,12 +967,13 @@ export class DualEngineSolver extends NedoSolver {
 
     _resetBroadphaseState() {
         if (!this.bpMetaBuf) return;
+        this._bpNeedsInit = true;
         this.device.queue.writeBuffer(this.bpMetaBuf, 0, this._bpZeroMeta);
         this.device.queue.writeBuffer(this.bpHashBuf, 0, this._bpZeroCounts);
     }
 
     _uploadStaticH() {
-        if (!this.cbRestMassHBuf) return;
+        if (!this.cbStepAuxBuf) return;
         const V = this.mesh.vertexCount;
         const rest = this.mesh.restPositions;
         const mass = this.mesh.vertexMass;
@@ -999,12 +1059,14 @@ export class DualEngineSolver extends NedoSolver {
             out[o5 + 3] = mass[v];
             out[o5 + 4] = sh[v];
         }
-        this.device.queue.writeBuffer(this.cbRestMassHBuf, 0, out);
+        // Upload static restMassH(5V) slice at byte offset 0 of cbStepAuxBuf
+        this.device.queue.writeBuffer(this.cbStepAuxBuf, 0, out);
     }
 
     uploadUniforms() {
         super.uploadUniforms();
         this._uploadStaticH();
+        this._uploadTlParams();
         this._uploadBpUniforms();
     }
 
@@ -1020,7 +1082,6 @@ export class DualEngineSolver extends NedoSolver {
         if (mode !== this.engine) {
             this.engine = mode;
             if (mode === "cblbfgs") {
-                // Force clean outer hash + narrowband build from current posBuf on hot-swap
                 this._resetBroadphaseState();
             }
         }
@@ -1097,7 +1158,7 @@ export class DualEngineSolver extends NedoSolver {
         pass.setBindGroup(0, this.bgPrepareStep);
         pass.dispatchWorkgroups(this.wgVerts64);
 
-        // 2. Step prep + GPU SE(3) rigid-body recentering
+        // 2. Step prep + stepAux packing + incremental GPU SE(3) rigid recentering
         pass.setBindGroup(0, this.bgBpSe3);
         pass.setPipeline(bp.pStepPrepReset);
         pass.dispatchWorkgroups(1);
@@ -1121,10 +1182,13 @@ export class DualEngineSolver extends NedoSolver {
             pass.dispatchWorkgroupsIndirect(ind, BP_IND_SE3_V);
         }
 
-        // 3. Ensure outer hash & narrowband valid before predictor (0 wgs on normal steps!)
-        this.encodeBpRefresh(pass, false);
+        // 3. Only build pre-predictor broadphase on first step after reset/engine-swap! (-11 dispatches/step!)
+        if (this._bpNeedsInit) {
+            this.encodeBpRefresh(pass, false);
+            this._bpNeedsInit = false;
+        }
 
-        // 4. Predictor DAT Pass 1 (pos -> inertial, bounded by outerRef & subRef)
+        // 4. Predictor DAT Pass 1 (pos -> inertial - g*dt^2, bounded by outerRef & subRef)
         pass.setBindGroup(0, this.bgBpCm);
         pass.setPipeline(bp.pPredInitDisp);
         pass.dispatchWorkgroups(this.wgVerts64);
@@ -1140,7 +1204,7 @@ export class DualEngineSolver extends NedoSolver {
         // 5. Post-predictor refresh (outer/narrowband build if predictor exited)
         this.encodeBpRefresh(pass, false);
 
-        // Optional extra indirect predictor passes (0 wgs when predActive == 0)
+        // Extra indirect predictor passes (0 workgroups when predActive == 0)
         for (let p = 0; p < this.extraPredPasses; p++) {
             pass.setBindGroup(0, this.bgBpCm);
             pass.setPipeline(bp.pPredInitDisp);
@@ -1189,50 +1253,78 @@ export class DualEngineSolver extends NedoSolver {
             pass.setBindGroup(0, this.bgCbContactVTEEGH);
             pass.dispatchWorkgroupsIndirect(ind, BP_IND_GRAD_VTEE);
 
-            if (this.isShell) {
-                pass.setPipeline(cb.pGatherShellGradHdiag);
-                pass.setBindGroup(0, this.bgCbGatherShellGH);
-                pass.dispatchWorkgroups(this.wgVerts32);
-            } else {
-                pass.setPipeline(cb.pGatherGradHdiag);
-                pass.setBindGroup(0, this.bgCbGatherGH);
-                pass.dispatchWorkgroups(this.wgVerts32);
-            }
-
-            pass.setPipeline(cb.pVertexEnergyHdiag);
-            pass.setBindGroup(0, this.bgCbVertexEnergyH);
-            pass.dispatchWorkgroups(this.wgVerts64);
+            // Single fused Gather + Contact List + Vertex Energy + Body Contact + StaticH! (-1 dispatch/iter!)
+            pass.setPipeline(this.isShell ? cb.pGatherVeShell : cb.pGatherVeTet);
+            pass.setBindGroup(0, this.bgCbGatherVe);
+            pass.dispatchWorkgroups(this.wgVerts32);
         } else {
             super.encodeGradient(pass);
         }
+    }
+
+    encodeGradientRms(pass) {
+        if (this.engine === "cblbfgs" && this.cbPipes) {
+            pass.setPipeline(this.cbPipes.pRmsPartial);
+            pass.setBindGroup(0, this.bgCbRmsPartial);
+            pass.dispatchWorkgroups(this.wgVerts64);
+        }
+        super.encodeGradientRms(pass);
     }
 
     encodeOneCblbfgsIteration(pass) {
         const cb = this.cbPipes;
         const bp = this.bpPipes;
         const ind = this.bpIndirectBuf;
+        const pSteps = this.tlConfig.p;
 
-        // 1. Compact L-BFGS (M = 6): iter-0 specialized fast path skips reduce + 6x6 solve!
+        // 1. Compute gTil = S^p g into cbTlBufB
+        pass.setPipeline(cb.pTlSmooth);
+        if (pSteps >= 2) {
+            pass.setBindGroup(0, this.bgTlSmoothGradToA);
+            pass.dispatchWorkgroups(this.wgVerts64);
+            pass.setBindGroup(0, this.bgTlSmoothAToB);
+            pass.dispatchWorkgroups(this.wgVerts64);
+        } else {
+            pass.setBindGroup(0, this.bgTlSmoothGradToB);
+            pass.dispatchWorkgroups(this.wgVerts64);
+        }
+
+        // 2. Two-Level SPD Preconditioned Compact L-BFGS (M = 6) -> zOut in cbTlBufA, local+hist in disp
         if (this.iterIndex === 0) {
-            pass.setPipeline(cb.pApplyIter0);
-            pass.setBindGroup(0, this.bgCbApplyIter0);
+            pass.setPipeline(cb.pTlIter0Pre);
+            pass.setBindGroup(0, this.bgTlIter0Pre);
             pass.dispatchWorkgroups(this.wgVerts64);
         } else {
             const maxSlots = Math.min(this.iterIndex - 1, 6);
-            pass.setPipeline(cb.pReduce);
-            pass.setBindGroup(0, this.bgCbReduceSlots[maxSlots]);
+            pass.setPipeline(cb.pTlReduce);
+            pass.setBindGroup(0, this.bgTlReduceSlots[maxSlots]);
             pass.dispatchWorkgroups(this.wgVerts64);
 
             pass.setPipeline(cb.pFinishSolve);
             pass.setBindGroup(0, this.bgCbFinishSolve);
             pass.dispatchWorkgroups(1);
 
-            pass.setPipeline(cb.pApplyDatInit);
-            pass.setBindGroup(0, this.bgCbApply);
+            pass.setPipeline(cb.pTlApplyPre);
+            pass.setBindGroup(0, this.bgTlApplyPre);
             pass.dispatchWorkgroups(this.wgVerts64);
         }
 
-        // 2. Single fused narrowband VT + undirected EE DAT truncation & two-level commit!
+        // 3. Apply S^p to zOut + fuse final smooth with combine + maxVertDisp + frac=1!
+        if (pSteps >= 2) {
+            pass.setPipeline(cb.pTlSmooth);
+            pass.setBindGroup(0, this.bgTlSmoothAToB);
+            pass.dispatchWorkgroups(this.wgVerts64);
+
+            pass.setPipeline(cb.pTlSmoothPost);
+            pass.setBindGroup(0, this.bgTlSmoothPostB);
+            pass.dispatchWorkgroups(this.wgVerts64);
+        } else {
+            pass.setPipeline(cb.pTlSmoothPost);
+            pass.setBindGroup(0, this.bgTlSmoothPostA);
+            pass.dispatchWorkgroups(this.wgVerts64);
+        }
+
+        // 4. Single fused narrowband VT + undirected EE DAT truncation & two-level commit!
         pass.setPipeline(bp.pDatTruncVTEE);
         pass.setBindGroup(0, this.bgBpDat);
         pass.dispatchWorkgroupsIndirect(ind, BP_IND_DAT_VTEE);
@@ -1260,22 +1352,22 @@ export class DualEngineSolver extends NedoSolver {
 
         // Warmup
         this.reset();
-        for (let s = 0; s < warmup; ) {
-            const b = Math.min(batchSize, warmup - s);
-            this.advanceSteps(b * iters, b, false);
-            s += b;
+        let done = 0;
+        while (done < warmup) {
+            const b = Math.min(batchSize, warmup - done);
+            done += this.advanceSteps(b * iters, b, false).stepsCompleted;
         }
         await this.device.queue.onSubmittedWorkDone();
 
-        // Timed run
+        // Timed run (properly counts stepsCompleted even when needsPerStepUniform splits batches!)
         this.reset();
         await this.device.queue.onSubmittedWorkDone();
         const t0 = performance.now();
-        for (let s = 0; s < nSteps; ) {
-            const b = Math.min(batchSize, nSteps - s);
-            const lastBatch = s + b >= nSteps;
-            this.advanceSteps(b * iters, b, lastBatch);
-            s += b;
+        done = 0;
+        while (done < nSteps) {
+            const b = Math.min(batchSize, nSteps - done);
+            const lastBatch = done + b >= nSteps;
+            done += this.advanceSteps(b * iters, b, lastBatch).stepsCompleted;
         }
         await this.device.queue.onSubmittedWorkDone();
         const elapsedMs = performance.now() - t0;

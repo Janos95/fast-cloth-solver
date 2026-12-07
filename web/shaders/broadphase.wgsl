@@ -310,16 +310,17 @@ fn hashCellKey(p: vec3<f32>, invCell: f32) -> u32 {
 }
 
 // =========================================================================
-// 1. Step Start Check + SE(3) Rigid-Body Recentering (6 storage buffers)
+// 1. Step Start Check + Incremental SE(3) Recentering + StepAux Pack (7 storage bufs)
 // =========================================================================
 
 @group(0) @binding(0) var<uniform> s_u: BpUniforms;
 @group(0) @binding(1) var<storage, read> s_pos: array<f32>;
 @group(0) @binding(2) var<storage, read> s_target: array<f32>;
-@group(0) @binding(3) var<storage, read_write> s_cand: array<f32>;
-@group(0) @binding(4) var<storage, read_write> s_ref: array<f32>;
-@group(0) @binding(5) var<storage, read_write> s_meta: array<atomic<u32>>;
-@group(0) @binding(6) var<storage, read_write> s_ind: array<u32>;
+@group(0) @binding(3) var<storage, read> s_bodyContact: array<f32>;
+@group(0) @binding(4) var<storage, read_write> s_cand: array<f32>;
+@group(0) @binding(5) var<storage, read_write> s_ref: array<f32>;
+@group(0) @binding(6) var<storage, read_write> s_meta: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> s_stepAux: array<f32>;
 
 var<workgroup> se3_smem0: array<vec4<f32>, 64>;
 var<workgroup> se3_smem1: array<vec4<f32>, 64>;
@@ -334,6 +335,16 @@ fn se3_meta_add_f32(idx: u32, delta: f32) {
         if (res.exchanged) { break; }
         oldBits = res.old_value;
     }
+}
+
+fn clampedSe3Half(a: vec3<f32>, b: vec3<f32>, datRadius: f32) -> vec3<f32> {
+    let half = 0.5 * (b - a);
+    let maxSh = 0.85 * datRadius;
+    let h2 = dot(half, half);
+    if (h2 > maxSh * maxSh) {
+        return half * (maxSh * inverseSqrt(h2));
+    }
+    return half;
 }
 
 @compute @workgroup_size(64)
@@ -360,7 +371,8 @@ fn bp_step_prep_reset(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// Copies pos -> cand, computes max dist^2(pos, oref) & max dist^2(both, oref) + SE(3) means in ONE pass!
+// Copies pos -> cand, packs [cur, inertial, bodyContact] into stepAux for fused gather+VE,
+// and computes max dist^2 to outerRef + incremental SE(3) means in ONE pass!
 @compute @workgroup_size(64)
 fn bp_se3_means_check(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -378,16 +390,34 @@ fn bp_se3_means_check(
     var mid = vec3<f32>(0.0);
     if (valid) {
         let a = ldV3_ro(&s_pos, i);
-        let b = ldV3_ro(&s_target, i) - vec3<f32>(0.0, s_u.gravDisp, 0.0);
+        let inrt = ldV3_ro(&s_target, i);
+        let b = inrt - vec3<f32>(0.0, s_u.gravDisp, 0.0);
         stV3(&s_cand, i, a);
+
+        // Pack stepAux dynamic slices: [restMassH(5V), cur(3V), inertial(3V), bodyContact(6V)]
+        let curOff = 5u * V + i * 3u;
+        s_stepAux[curOff + 0u] = a.x; s_stepAux[curOff + 1u] = a.y; s_stepAux[curOff + 2u] = a.z;
+        let inrtOff = 8u * V + i * 3u;
+        s_stepAux[inrtOff + 0u] = inrt.x; s_stepAux[inrtOff + 1u] = inrt.y; s_stepAux[inrtOff + 2u] = inrt.z;
+        let bcSrc = i * 6u;
+        let bcDst = 11u * V + i * 6u;
+        s_stepAux[bcDst + 0u] = s_bodyContact[bcSrc + 0u];
+        s_stepAux[bcDst + 1u] = s_bodyContact[bcSrc + 1u];
+        s_stepAux[bcDst + 2u] = s_bodyContact[bcSrc + 2u];
+        s_stepAux[bcDst + 3u] = s_bodyContact[bcSrc + 3u];
+        s_stepAux[bcDst + 4u] = s_bodyContact[bcSrc + 4u];
+        s_stepAux[bcDst + 5u] = s_bodyContact[bcSrc + 5u];
+
         if (outerValid) {
             let oref = ldV3_rw(&s_ref, i);
+            let ch = clampedSe3Half(a, b, s_u.datRadius);
+            let bClamped = a + 2.0 * ch;
             let da = a - oref;
-            let db = b - oref;
+            let db = bClamped - oref;
             dp = dot(da, da);
             dm = max(dp, dot(db, db));
             rb = ldV3_rw(&s_ref, V + i);
-            mid = (a + b) * 0.5;
+            mid = a + ch;
         }
     }
 
@@ -419,20 +449,6 @@ fn bp_se3_means_check(
     }
 }
 
-@compute @workgroup_size(1)
-fn bp_se3_decide() {
-    let outerValid = atomicLoad(&s_meta[M_OUTER_VALID]) != 0u;
-    let d0 = o2f(atomicLoad(&s_meta[M_SE3_MAX_D0]));
-    let safeR = s_u.datRadius * 0.78;
-    let doSe3 = outerValid && (d0 >= safeR * safeR);
-    if (!outerValid) {
-        atomicStore(&s_meta[M_NEED_OUTER], 1u);
-    }
-    atomicStore(&s_meta[M_NEED_SE3], select(0u, 1u, doSe3));
-    setIndirectSlot(&s_ind, IND_SE3_V, select(0u, s_u.wgV, doSe3));
-    setIndirectSlot(&s_ind, IND_SE3_1, select(0u, 1u, doSe3));
-}
-
 @compute @workgroup_size(64)
 fn bp_se3_cov(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -459,7 +475,7 @@ fn bp_se3_cov(
         let a = ldV3_ro(&s_pos, i);
         let b = ldV3_ro(&s_target, i) - vec3<f32>(0.0, s_u.gravDisp, 0.0);
         let rb = ldV3_rw(&s_ref, V + i);
-        let d = (a + b) * 0.5 - mc;
+        let d = (a + clampedSe3Half(a, b, s_u.datRadius)) - mc;
         let p = rb - mr;
         r0 = d.x * p;
         r1 = d.y * p;
@@ -580,8 +596,11 @@ fn bp_se3_bounds(
     if (i < V) {
         let rb = ldV3_rw(&s_ref, V + i);
         let rot = vec3<f32>(dot(r0, rb), dot(r1, rb), dot(r2, rb));
-        let d0 = ldV3_ro(&s_pos, i) - rot;
-        let d1 = ldV3_ro(&s_target, i) - vec3<f32>(0.0, s_u.gravDisp, 0.0) - rot;
+        let a = ldV3_ro(&s_pos, i);
+        let b = ldV3_ro(&s_target, i) - vec3<f32>(0.0, s_u.gravDisp, 0.0);
+        let bClamped = a + 2.0 * clampedSe3Half(a, b, s_u.datRadius);
+        let d0 = a - rot;
+        let d1 = bClamped - rot;
         lo = min(d0, d1);
         hi = max(d0, d1);
     }
@@ -626,8 +645,11 @@ fn bp_se3_verify(
     if (i < V) {
         let rb = ldV3_rw(&s_ref, V + i);
         let nr = vec3<f32>(dot(r0, rb), dot(r1, rb), dot(r2, rb)) + tc;
-        let d0v = ldV3_ro(&s_pos, i) - nr;
-        let d1v = ldV3_ro(&s_target, i) - vec3<f32>(0.0, s_u.gravDisp, 0.0) - nr;
+        let a = ldV3_ro(&s_pos, i);
+        let b = ldV3_ro(&s_target, i) - vec3<f32>(0.0, s_u.gravDisp, 0.0);
+        let bClamped = a + 2.0 * clampedSe3Half(a, b, s_u.datRadius);
+        let d0v = a - nr;
+        let d1v = bClamped - nr;
         lp0 = dot(d0v, d0v);
         lboth = max(lp0, dot(d1v, d1v));
     }
@@ -678,24 +700,43 @@ fn bp_se3_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
     stV3(&s_ref, i, nr);
 }
 
+// Indirect setup kernels (2 storage buffers: si_meta, si_ind -> zero indirect aliasing!)
+@group(0) @binding(0) var<uniform> si_u: BpUniforms;
+@group(0) @binding(1) var<storage, read_write> si_meta: array<atomic<u32>>;
+@group(0) @binding(2) var<storage, read_write> si_ind: array<u32>;
+
+@compute @workgroup_size(1)
+fn bp_se3_decide() {
+    let outerValid = atomicLoad(&si_meta[M_OUTER_VALID]) != 0u;
+    let d0 = o2f(atomicLoad(&si_meta[M_SE3_MAX_D0]));
+    let safeR = si_u.datRadius * 0.78;
+    let doSe3 = outerValid && (d0 >= safeR * safeR);
+    if (!outerValid) {
+        atomicStore(&si_meta[M_NEED_OUTER], 1u);
+    }
+    atomicStore(&si_meta[M_NEED_SE3], select(0u, 1u, doSe3));
+    setIndirectSlot(&si_ind, IND_SE3_V, select(0u, si_u.wgV, doSe3));
+    setIndirectSlot(&si_ind, IND_SE3_1, select(0u, 1u, doSe3));
+}
+
 @compute @workgroup_size(1)
 fn bp_set_outer_indirect() {
-    let need = (atomicLoad(&s_meta[M_NEED_OUTER]) != 0u) || (atomicLoad(&s_meta[M_OUTER_VALID]) == 0u);
-    atomicStore(&s_meta[M_OUTER_RAN], select(0u, 1u, need));
+    let need = (atomicLoad(&si_meta[M_NEED_OUTER]) != 0u) || (atomicLoad(&si_meta[M_OUTER_VALID]) == 0u);
+    atomicStore(&si_meta[M_OUTER_RAN], select(0u, 1u, need));
     if (need) {
-        atomicStore(&s_meta[M_MAX_EXT_F], f2o(0.0));
-        atomicStore(&s_meta[M_MAX_EXT_E], f2o(0.0));
-        atomicStore(&s_meta[M_OUTER_VT], 0u);
-        atomicStore(&s_meta[M_OUTER_EE], 0u);
-        atomicAdd(&s_meta[M_OUTER_REFS], 1u);
+        atomicStore(&si_meta[M_MAX_EXT_F], f2o(0.0));
+        atomicStore(&si_meta[M_MAX_EXT_E], f2o(0.0));
+        atomicStore(&si_meta[M_OUTER_VT], 0u);
+        atomicStore(&si_meta[M_OUTER_EE], 0u);
+        atomicAdd(&si_meta[M_OUTER_REFS], 1u);
     }
-    let wgSVq = (s_u.surfV + 1u) >> 1u;
-    let wgEq  = (s_u.E + 1u) >> 1u;
-    setIndirectSlot(&s_ind, IND_HASH_PREP,  select(0u, s_u.wgFE + s_u.wgV, need));
-    setIndirectSlot(&s_ind, IND_HASH_PRIM,  select(0u, s_u.wgFE, need));
-    setIndirectSlot(&s_ind, IND_PREFIX_2,   select(0u, 2u, need));
-    setIndirectSlot(&s_ind, IND_QUERY_VTEE, select(0u, wgSVq + wgEq, need));
-    setIndirectSlot(&s_ind, IND_HASH_1,     select(0u, 1u, need));
+    let wgSVq = (si_u.surfV + 1u) >> 1u;
+    let wgEq  = (si_u.E + 1u) >> 1u;
+    setIndirectSlot(&si_ind, IND_HASH_PREP,  select(0u, si_u.wgFE + si_u.wgV, need));
+    setIndirectSlot(&si_ind, IND_HASH_PRIM,  select(0u, si_u.wgFE, need));
+    setIndirectSlot(&si_ind, IND_PREFIX_2,   select(0u, 2u, need));
+    setIndirectSlot(&si_ind, IND_QUERY_VTEE, select(0u, wgSVq + wgEq, need));
+    setIndirectSlot(&si_ind, IND_HASH_1,     select(0u, 1u, need));
 }
 
 // =========================================================================
@@ -1086,8 +1127,8 @@ fn bp_hash_fin_and_set_nb() {
     }
     let ovt = atomicLoad(&nb_meta[M_OUTER_VT]);
     let oee = atomicLoad(&nb_meta[M_OUTER_EE]);
-    let wgVt = select(0u, min((ovt + 127u) / 128u, 128u), need && ovt > 0u);
-    let wgEe = select(0u, min((oee + 127u) / 128u, 128u), need && oee > 0u);
+    let wgVt = select(0u, min((ovt + 127u) / 128u, 2048u), need && ovt > 0u);
+    let wgEe = select(0u, min((oee + 127u) / 128u, 2048u), need && oee > 0u);
     atomicStore(&nb_meta[M_NB_WG_VT], wgVt);
     atomicStore(&nb_meta[M_NB_WG_EE], wgEe);
     atomicStore(&nb_meta[M_NB_RAN], select(0u, 1u, need));
@@ -1098,7 +1139,7 @@ fn bp_hash_fin_and_set_nb() {
     setIndirectSlot(&nb_ind, IND_NB_1,     select(0u, 1u, need));
 }
 
-// Build per-vertex subRef + adaptive r_v[i] (covers BOTH optimizer motion & predictor velocity!)
+// Build per-vertex subRef + adaptive r_v[i] (1.5mm floor prevents single-vertex L-BFGS clipping spikes!)
 @compute @workgroup_size(64)
 fn bp_nb_prep_build(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -1107,7 +1148,7 @@ fn bp_nb_prep_build(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rBase = V * 12u; // 4 * 3V floats
     let cp = ldV3_ro(&nb_cand, i);
     let pp = ldV3_ro(&nb_pos, i);
-    let minR = min(0.0006, nb_u.datRadius);
+    let minR = min(0.0015, nb_u.datRadius);
     let usePrev = atomicLoad(&nb_meta[M_HAS_PREV]) != 0u;
     let predMove = length(cp - pp);
     let optMove = select(0.0, length(pp - ldV3_rw(&nb_ref, 3u * V + i)), usePrev);
@@ -1311,10 +1352,10 @@ fn bp_nb_finalize() {
     atomicStore(&fn_meta[M_NEED_NB], 0u);
     atomicStore(&fn_meta[M_HAS_PREV], 1u);
 
-    let wgGradVt = select(0u, min((gvt + 127u) / 128u, 128u), gvt > 0u);
-    let wgGradEe = select(0u, min((gee + 127u) / 128u, 128u), gee > 0u);
-    let wgDatVt  = select(0u, min((dvt + 127u) / 128u, 128u), dvt > 0u);
-    let wgDatEe  = select(0u, min((dee + 127u) / 128u, 128u), dee > 0u);
+    let wgGradVt = select(0u, min((gvt + 127u) / 128u, 2048u), gvt > 0u);
+    let wgGradEe = select(0u, min((gee + 127u) / 128u, 2048u), gee > 0u);
+    let wgDatVt  = select(0u, min((dvt + 127u) / 128u, 2048u), dvt > 0u);
+    let wgDatEe  = select(0u, min((dee + 127u) / 128u, 2048u), dee > 0u);
 
     atomicStore(&fn_meta[M_GRAD_WG_VT], wgGradVt);
     atomicStore(&fn_meta[M_GRAD_WG_EE], wgGradEe);
