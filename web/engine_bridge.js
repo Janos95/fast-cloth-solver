@@ -49,7 +49,6 @@ async function getCblbfgsPipelines(device) {
                 pContactEEGradHdiag,
                 pGatherGradHdiag,
                 pGatherShellGradHdiag,
-                pSmoothVec3,
                 pVertexEnergyHdiag,
                 pApplyIter0,
                 pReduce,
@@ -61,7 +60,6 @@ async function getCblbfgsPipelines(device) {
                 mk("cb_contact_ee_grad_hdiag"),
                 mk("cb_gather_grad_hdiag"),
                 mk("cb_gather_shell_grad_hdiag"),
-                mk("cb_smooth_vec3"),
                 mk("cb_vertex_energy_hdiag"),
                 mk("cblbfgs_apply_iter0_dat_init"),
                 mk("cblbfgs_reduce"),
@@ -74,7 +72,6 @@ async function getCblbfgsPipelines(device) {
                 pContactEEGradHdiag,
                 pGatherGradHdiag,
                 pGatherShellGradHdiag,
-                pSmoothVec3,
                 pVertexEnergyHdiag,
                 pApplyIter0,
                 pReduce,
@@ -152,8 +149,6 @@ export class DualEngineSolver extends NedoSolver {
             f32[3] = 8.0;  // gammaMax
             f32[4] = maxVertDisp;
             u32[5] = ms;   // maxSlots (statically uniform bound!)
-            f32[6] = 0.55; // smoothA (degree-normalized 1-ring low-pass)
-            f32[7] = 0.55; // smoothB
             this.cbParamsBufs.push(
                 track(makeBuf(device, 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, `cbParams_${ms}`, ab))
             );
@@ -164,7 +159,6 @@ export class DualEngineSolver extends NedoSolver {
         this.cbVecsBuf = track(makeBuf(device, 14 * V * 12, RW, "cbVecs"));
         this.cbPartialsBuf = track(makeBuf(device, this.wgVerts64 * 64 * 4, RW, "cbPartials"));
         this.cbHdiagBuf = track(makeBuf(device, V * 24, RW, "cbHdiag"));
-        this.cbSmoothTmpBuf = track(makeBuf(device, V * 12, RW, "cbSmoothTmp"));
         // Interleaved [gx, gy, gz, vx, vy, vz] per tet corner (6 floats * 4 corners * T)
         this.cbCornerGHBuf = track(makeBuf(device, Math.max(1, T) * 96, RW, "cbCornerGH"));
         // Lock-free contact contribution nodes carrying both grad + Sym3 Hessian (40 bytes/node)
@@ -245,24 +239,6 @@ export class DualEngineSolver extends NedoSolver {
             [6, this.gradBuf],
             [7, this.cbHdiagBuf],
             [8, this.rmsPartialBuf],
-        ]);
-
-        // 1-ring symmetric graph low-pass smoother bind groups (disp -> tmp -> disp)
-        this.bgCbSmooth1 = mkBG(cbPipes.pSmoothVec3, [
-            [0, this.uniformBuf],
-            [1, this.cbParamsBuf],
-            [2, this.displacementBuf],
-            [3, this.graphRowPtrBuf],
-            [4, this.graphSrcBuf],
-            [5, this.cbSmoothTmpBuf],
-        ]);
-        this.bgCbSmooth2 = mkBG(cbPipes.pSmoothVec3, [
-            [0, this.uniformBuf],
-            [1, this.cbParamsBuf],
-            [2, this.cbSmoothTmpBuf],
-            [3, this.graphRowPtrBuf],
-            [4, this.graphSrcBuf],
-            [5, this.displacementBuf],
         ]);
 
         // L-BFGS bind groups
@@ -483,20 +459,7 @@ export class DualEngineSolver extends NedoSolver {
             pass.dispatchWorkgroups(this.wgVerts64);
         }
 
-        // 2. For volumetric tets at low iteration budgets (iter < 5), apply a 2-pass
-        //    degree-normalized 1-ring symmetric graph low-pass filter to propagate
-        //    impact impulses cleanly and crush high-frequency contact jitter.
-        if (!this.isShell && this.iterIndex < 5) {
-            pass.setPipeline(cb.pSmoothVec3);
-            pass.setBindGroup(0, this.bgCbSmooth1);
-            pass.dispatchWorkgroups(this.wgVerts64);
-
-            pass.setPipeline(cb.pSmoothVec3);
-            pass.setBindGroup(0, this.bgCbSmooth2);
-            pass.dispatchWorkgroups(this.wgVerts64);
-        }
-
-        // 3. Exact shared NeDO DAT truncation & commit
+        // 2. Exact shared NeDO DAT truncation & commit
         pass.setPipeline(np.pDatTruncVT);
         pass.setBindGroup(0, this.bgDatPlanarVTFromCand);
         pass.dispatchWorkgroupsIndirect(ind, 0);
