@@ -428,25 +428,29 @@ __device__ __forceinline__ float pair_eps(const Vec3& p0, const Vec3& p1, const 
 __device__ __forceinline__ Vec3 division_plane(const Vec3& n, const Vec3& neg_sup, float gap,
                                                float pos_app, float neg_app, float eps) {
     float ratio = 0.5f;
-    float total = pos_app + neg_app;
-    if (total > SMALL_LEN_EPS) {
-        ratio = clampf(neg_app / total, 0.0f, 1.0f);
+    if (gap >= 2.0f * eps) {
+        float total = pos_app + neg_app;
+        if (total > 0.0f) {
+            ratio = neg_app / total;
+        }
+        float lo = fmaxf(0.05f, eps / gap);
+        ratio = clampf(ratio, lo, 1.0f - lo);
     }
-    float offset = ratio * gap;
-    if (gap > 2.0f * eps) {
-        offset = clampf(offset, eps, gap - eps);
-    }
-    return neg_sup + n * offset;
+    return neg_sup + n * (ratio * gap);
 }
 
 __device__ __forceinline__ float plane_truncation_t(const Vec3& point, const Vec3& disp,
                                                     const Vec3& n, const Vec3& plane_pt,
                                                     float gamma, float eps) {
-    float approach = -dot(n, disp);
-    if (approach <= SMALL_LEN_EPS) return 1.0f;
-    float clearance = dot(n, point - plane_pt);
-    float budget = gamma * fmaxf(clearance - eps, 0.0f);
-    return clampf(budget / approach, 0.0f, 1.0f);
+    float s0 = dot(n, point - plane_pt) - eps;
+    float s1 = s0 + dot(n, disp);
+    if (s0 < 0.0f) {
+        return (s1 >= s0) ? 1.0f : 0.0f;
+    }
+    if (s1 >= 0.0f) {
+        return 1.0f;
+    }
+    return clampf((s0 / (s0 - s1)) * gamma, 0.0f, 1.0f);
 }
 
 __device__ __forceinline__ bool vt_division_plane(const Vec3& p, const Vec3& dv,
@@ -536,65 +540,9 @@ __device__ __forceinline__ float ball_budget(const Vec3& point, const Vec3& dir,
 }
 
 // =========================================================================
-// Exact SE(3) Polar Decomposition (Higham Frobenius-scaled + Gram-Schmidt)
+// Fast FP32 SE(3) Polar Decomposition (Higham Frobenius-scaled + Gram-Schmidt)
 // =========================================================================
 
-__device__ __forceinline__ bool solve_polar_se3(const double H[9], float R_out[9]) {
-    double fnorm = 0.0;
-    for (int k = 0; k < 9; ++k) fnorm += H[k] * H[k];
-    if (fnorm < 1e-24) return false;
-    double inv_f = 1.0 / sqrt(fnorm);
-    double A[9];
-    for (int k = 0; k < 9; ++k) A[k] = H[k] * inv_f;
-
-    for (int it = 0; it < 20; ++it) {
-        double c0 = A[4]*A[8] - A[5]*A[7];
-        double c1 = A[5]*A[6] - A[3]*A[8];
-        double c2 = A[3]*A[7] - A[4]*A[6];
-        double c3 = A[7]*A[2] - A[8]*A[1];
-        double c4 = A[8]*A[0] - A[6]*A[2];
-        double c5 = A[6]*A[1] - A[7]*A[0];
-        double c6 = A[1]*A[5] - A[2]*A[4];
-        double c7 = A[2]*A[3] - A[0]*A[5];
-        double c8 = A[0]*A[4] - A[1]*A[3];
-        double det = A[0]*c0 + A[1]*c1 + A[2]*c2;
-        if (fabs(det) < 1e-24) return false;
-        double inv_det = 1.0 / det;
-        double B[9] = {c0*inv_det, c1*inv_det, c2*inv_det,
-                       c3*inv_det, c4*inv_det, c5*inv_det,
-                       c6*inv_det, c7*inv_det, c8*inv_det};
-        double na2 = 0.0, nb2 = 0.0;
-        for (int k = 0; k < 9; ++k) { na2 += A[k]*A[k]; nb2 += B[k]*B[k]; }
-        double gamma = sqrt(sqrt(nb2 / fmax(na2, 1e-30)));
-        double igamma = 1.0 / gamma;
-        double diff = 0.0;
-        for (int k = 0; k < 9; ++k) {
-            double nxt = 0.5 * (gamma * A[k] + igamma * B[k]);
-            diff += (nxt - A[k]) * (nxt - A[k]);
-            A[k] = nxt;
-        }
-        if (diff < 1e-14) break;
-    }
-    double det = A[0]*(A[4]*A[8]-A[5]*A[7]) - A[1]*(A[3]*A[8]-A[5]*A[6]) + A[2]*(A[3]*A[7]-A[4]*A[6]);
-    if (det < 0.999 || det > 1.001) return false;
-
-    double r0[3] = {A[0], A[1], A[2]};
-    double n0 = 1.0 / sqrt(r0[0]*r0[0] + r0[1]*r0[1] + r0[2]*r0[2]);
-    r0[0] *= n0; r0[1] *= n0; r0[2] *= n0;
-    double r1[3] = {A[3], A[4], A[5]};
-    double d01 = r0[0]*r1[0] + r0[1]*r1[1] + r0[2]*r1[2];
-    r1[0] -= d01*r0[0]; r1[1] -= d01*r0[1]; r1[2] -= d01*r0[2];
-    double n1 = 1.0 / sqrt(r1[0]*r1[0] + r1[1]*r1[1] + r1[2]*r1[2]);
-    r1[0] *= n1; r1[1] *= n1; r1[2] *= n1;
-    double r2[3] = {r0[1]*r1[2] - r0[2]*r1[1], r0[2]*r1[0] - r0[0]*r1[2], r0[0]*r1[1] - r0[1]*r1[0]};
-
-    R_out[0] = (float)r0[0]; R_out[1] = (float)r0[1]; R_out[2] = (float)r0[2];
-    R_out[3] = (float)r1[0]; R_out[4] = (float)r1[1]; R_out[5] = (float)r1[2];
-    R_out[6] = (float)r2[0]; R_out[7] = (float)r2[1]; R_out[8] = (float)r2[2];
-    return true;
-}
-
-// Fast FP32 SE(3) Polar Decomposition (Higham Frobenius-scaled + Gram-Schmidt; 20x faster on sm_89!)
 __device__ __forceinline__ bool solve_polar_se3_f32(const float H[9], float R_out[9]) {
     float fnorm = 0.0f;
     #pragma unroll

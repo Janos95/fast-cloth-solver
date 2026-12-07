@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <numeric>
 #include <random>
@@ -71,7 +72,7 @@ struct SceneData {
     std::vector<int32_t> attach_ids;  // n_at
     std::vector<float> attach_init;   // 3*n_at
     std::vector<float> attach_seq;    // n_steps * 3 * n_at (optional)
-    float attach_stiffness = 1000.0f;
+    float attach_stiffness = 0.0f;    // Matches NeDO default (0 unless scene YAML sets it)
 
     // Moving pins (e.g. twist)
     int n_pins = 0;
@@ -296,7 +297,274 @@ inline void build_contact_filters(
     }
 }
 
+inline double host_point_tri_dist_sq(const V3& p, const V3& a, const V3& b, const V3& c) {
+    V3 ab = b - a, ac = c - a, ap = p - a;
+    double d1 = vdot(ab, ap), d2 = vdot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) return vdot(ap, ap);
+    V3 bp = p - b;
+    double d3 = vdot(ab, bp), d4 = vdot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) return vdot(bp, bp);
+    double vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+        double v = d1 / (d1 - d3);
+        V3 q = a + ab * v;
+        return vdot(p - q, p - q);
+    }
+    V3 cp = p - c;
+    double d5 = vdot(ab, cp), d6 = vdot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) return vdot(cp, cp);
+    double vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        double w = d2 / (d2 - d6);
+        V3 q = a + ac * w;
+        return vdot(p - q, p - q);
+    }
+    double va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        V3 q = b + (c - b) * w;
+        return vdot(p - q, p - q);
+    }
+    double denom = 1.0 / (va + vb + vc);
+    double v = vb * denom, w = vc * denom;
+    V3 q = a + ab * v + ac * w;
+    return vdot(p - q, p - q);
+}
+
+inline double host_seg_seg_dist_sq(const V3& p1, const V3& q1, const V3& p2, const V3& q2) {
+    V3 d1 = q1 - p1, d2 = q2 - p2, r = p1 - p2;
+    double a = vdot(d1, d1), e = vdot(d2, d2), f = vdot(d2, r);
+    double s = 0.0, t = 0.0;
+    if (a <= 1e-18 && e <= 1e-18) return vdot(r, r);
+    if (a <= 1e-18) {
+        t = std::clamp(f / e, 0.0, 1.0);
+    } else {
+        double c = vdot(d1, r);
+        if (e <= 1e-18) {
+            s = std::clamp(-c / a, 0.0, 1.0);
+        } else {
+            double b = vdot(d1, d2);
+            double denom = a * e - b * b;
+            s = (denom != 0.0) ? std::clamp((b * f - c * e) / denom, 0.0, 1.0) : 0.0;
+            t = (b * s + f) / e;
+            if (t < 0.0) { t = 0.0; s = std::clamp(-c / a, 0.0, 1.0); }
+            else if (t > 1.0) { t = 1.0; s = std::clamp((b - c) / a, 0.0, 1.0); }
+        }
+    }
+    V3 diff = (p1 + d1 * s) - (p2 + d2 * t);
+    return vdot(diff, diff);
+}
+
+inline void add_rest_exclusions(
+    int V, const std::vector<float>& rest,
+    const std::vector<int32_t>& faces, const std::vector<int32_t>& edges,
+    float radius,
+    std::vector<int32_t>& vt_fo, std::vector<int32_t>& vt_ft,
+    std::vector<int32_t>& ee_fo, std::vector<int32_t>& ee_ft
+) {
+    if (radius <= 0.0f) return;
+    int F = (int)faces.size() / 3;
+    int E = (int)edges.size() / 2;
+    if (F == 0 || E == 0) return;
+
+    auto get_r = [&](int i) -> V3 { return {rest[3*i], rest[3*i+1], rest[3*i+2]}; };
+    double r = (double)radius;
+    double r2 = r * r;
+
+    double sum_el = 0.0;
+    for (int e = 0; e < E; ++e) sum_el += vnorm(get_r(edges[2*e+1]) - get_r(edges[2*e]));
+    double cell = std::max(r, (E > 0 ? sum_el / E : r) * 1.5);
+    double inv_cell = 1.0 / cell;
+
+    auto cell_key = [](int ix, int iy, int iz) -> uint64_t {
+        uint64_t ux = (uint64_t)(uint32_t)(ix + (1 << 20)) & 0x1FFFFFu;
+        uint64_t uy = (uint64_t)(uint32_t)(iy + (1 << 20)) & 0x1FFFFFu;
+        uint64_t uz = (uint64_t)(uint32_t)(iz + (1 << 20)) & 0x1FFFFFu;
+        return (ux << 42) | (uy << 21) | uz;
+    };
+
+    std::vector<std::vector<int32_t>> vt_rows(V), ee_rows(E);
+    for (int v = 0; v < V; ++v) vt_rows[v].assign(vt_ft.begin() + vt_fo[v], vt_ft.begin() + vt_fo[v + 1]);
+    for (int e = 0; e < E; ++e) ee_rows[e].assign(ee_ft.begin() + ee_fo[e], ee_ft.begin() + ee_fo[e + 1]);
+
+    // 1) VT rest exclusions (surface vertices only)
+    std::vector<uint8_t> is_surf(V, 0);
+    std::unordered_map<uint64_t, std::vector<int32_t>> fgrid;
+    fgrid.reserve((size_t)F * 4);
+    for (int f = 0; f < F; ++f) {
+        int i0 = faces[3*f], i1 = faces[3*f+1], i2 = faces[3*f+2];
+        is_surf[i0] = is_surf[i1] = is_surf[i2] = 1;
+        V3 a = get_r(i0), b = get_r(i1), c = get_r(i2);
+        int x0 = (int)std::floor((std::min({a.x, b.x, c.x}) - r) * inv_cell);
+        int x1 = (int)std::floor((std::max({a.x, b.x, c.x}) + r) * inv_cell);
+        int y0 = (int)std::floor((std::min({a.y, b.y, c.y}) - r) * inv_cell);
+        int y1 = (int)std::floor((std::max({a.y, b.y, c.y}) + r) * inv_cell);
+        int z0 = (int)std::floor((std::min({a.z, b.z, c.z}) - r) * inv_cell);
+        int z1 = (int)std::floor((std::max({a.z, b.z, c.z}) + r) * inv_cell);
+        for (int iz = z0; iz <= z1; ++iz)
+            for (int iy = y0; iy <= y1; ++iy)
+                for (int ix = x0; ix <= x1; ++ix)
+                    fgrid[cell_key(ix, iy, iz)].push_back(f);
+    }
+    for (int v = 0; v < V; ++v) {
+        if (!is_surf[v]) continue;
+        V3 pv = get_r(v);
+        int ix = (int)std::floor(pv.x * inv_cell);
+        int iy = (int)std::floor(pv.y * inv_cell);
+        int iz = (int)std::floor(pv.z * inv_cell);
+        auto it = fgrid.find(cell_key(ix, iy, iz));
+        if (it == fgrid.end()) continue;
+        auto& row = vt_rows[v];
+        for (int f : it->second) {
+            int i0 = faces[3*f], i1 = faces[3*f+1], i2 = faces[3*f+2];
+            if (v == i0 || v == i1 || v == i2) continue;
+            if (host_point_tri_dist_sq(pv, get_r(i0), get_r(i1), get_r(i2)) < r2) {
+                row.push_back(f);
+            }
+        }
+        std::sort(row.begin(), row.end());
+        row.erase(std::unique(row.begin(), row.end()), row.end());
+    }
+
+    // 2) EE rest exclusions
+    std::unordered_map<uint64_t, std::vector<int32_t>> egrid;
+    egrid.reserve((size_t)E * 4);
+    for (int e = 0; e < E; ++e) {
+        V3 a = get_r(edges[2*e]), b = get_r(edges[2*e+1]);
+        int x0 = (int)std::floor((std::min(a.x, b.x) - r) * inv_cell);
+        int x1 = (int)std::floor((std::max(a.x, b.x) + r) * inv_cell);
+        int y0 = (int)std::floor((std::min(a.y, b.y) - r) * inv_cell);
+        int y1 = (int)std::floor((std::max(a.y, b.y) + r) * inv_cell);
+        int z0 = (int)std::floor((std::min(a.z, b.z) - r) * inv_cell);
+        int z1 = (int)std::floor((std::max(a.z, b.z) + r) * inv_cell);
+        for (int iz = z0; iz <= z1; ++iz)
+            for (int iy = y0; iy <= y1; ++iy)
+                for (int ix = x0; ix <= x1; ++ix)
+                    egrid[cell_key(ix, iy, iz)].push_back(e);
+    }
+    for (const auto& kv : egrid) {
+        const auto& bucket = kv.second;
+        size_t m = bucket.size();
+        for (size_t i = 0; i < m; ++i) {
+            int ea = bucket[i];
+            int a0 = edges[2*ea], a1 = edges[2*ea+1];
+            V3 pa0 = get_r(a0), pa1 = get_r(a1);
+            for (size_t j = i + 1; j < m; ++j) {
+                int eb = bucket[j];
+                int b0 = edges[2*eb], b1 = edges[2*eb+1];
+                if (a0 == b0 || a0 == b1 || a1 == b0 || a1 == b1) continue;
+                if (host_seg_seg_dist_sq(pa0, pa1, get_r(b0), get_r(b1)) < r2) {
+                    int lo = std::min(ea, eb), hi = std::max(ea, eb);
+                    ee_rows[lo].push_back(hi);
+                }
+            }
+        }
+    }
+    for (int e = 0; e < E; ++e) {
+        auto& row = ee_rows[e];
+        std::sort(row.begin(), row.end());
+        row.erase(std::unique(row.begin(), row.end()), row.end());
+    }
+
+    vt_fo.assign(V + 1, 0); vt_ft.clear();
+    for (int v = 0; v < V; ++v) {
+        vt_ft.insert(vt_ft.end(), vt_rows[v].begin(), vt_rows[v].end());
+        vt_fo[v + 1] = (int32_t)vt_ft.size();
+    }
+    ee_fo.assign(E + 1, 0); ee_ft.clear();
+    for (int e = 0; e < E; ++e) {
+        ee_ft.insert(ee_ft.end(), ee_rows[e].begin(), ee_rows[e].end());
+        ee_fo[e + 1] = (int32_t)ee_ft.size();
+    }
+}
+
+inline uint32_t morton_part1by2(uint32_t x) {
+    x &= 0x3FFu;
+    x = (x | (x << 16)) & 0x030000FFu;
+    x = (x | (x <<  8)) & 0x0300F00Fu;
+    x = (x | (x <<  4)) & 0x030C30C3u;
+    x = (x | (x <<  2)) & 0x09249249u;
+    return x;
+}
+
+inline void morton_reorder_scene(SceneData& s) {
+    int V = (int)s.rest.size() / 3;
+    if (V <= 1) return;
+    for (uint8_t p : s.pinned) if (p) return;
+
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    for (int i = 0; i < V; ++i)
+        for (int d = 0; d < 3; ++d) {
+            lo[d] = std::min(lo[d], s.rest[3*i + d]);
+            hi[d] = std::max(hi[d], s.rest[3*i + d]);
+        }
+    float inv[3];
+    for (int d = 0; d < 3; ++d) inv[d] = 1023.0f / std::max(hi[d] - lo[d], 1e-6f);
+
+    std::vector<std::pair<uint32_t, int32_t>> order(V);
+    for (int i = 0; i < V; ++i) {
+        uint32_t ix = (uint32_t)std::clamp((s.rest[3*i+0] - lo[0]) * inv[0], 0.0f, 1023.0f);
+        uint32_t iy = (uint32_t)std::clamp((s.rest[3*i+1] - lo[1]) * inv[1], 0.0f, 1023.0f);
+        uint32_t iz = (uint32_t)std::clamp((s.rest[3*i+2] - lo[2]) * inv[2], 0.0f, 1023.0f);
+        uint32_t code = (morton_part1by2(ix) << 2) | (morton_part1by2(iy) << 1) | morton_part1by2(iz);
+        order[i] = {code, i};
+    }
+    std::stable_sort(order.begin(), order.end());
+
+    std::vector<int32_t> inv_perm(V);
+    for (int ni = 0; ni < V; ++ni) inv_perm[order[ni].second] = ni;
+
+    auto perm_vec3 = [&](std::vector<float>& arr) {
+        if ((int)arr.size() != 3 * V) return;
+        std::vector<float> tmp(3 * V);
+        for (int ni = 0; ni < V; ++ni) {
+            int oi = order[ni].second;
+            tmp[3*ni+0] = arr[3*oi+0]; tmp[3*ni+1] = arr[3*oi+1]; tmp[3*ni+2] = arr[3*oi+2];
+        }
+        arr.swap(tmp);
+    };
+    perm_vec3(s.rest);
+    perm_vec3(s.init_pos);
+    perm_vec3(s.init_vel);
+
+    for (int32_t& id : s.faces) id = inv_perm[id];
+    for (int32_t& id : s.tets) id = inv_perm[id];
+    for (int32_t& id : s.stitch_idx) id = inv_perm[id];
+    for (int32_t& id : s.attach_ids) id = inv_perm[id];
+
+    if (!s.tets.empty()) {
+        int T = (int)s.tets.size() / 4;
+        std::vector<std::pair<int32_t, int32_t>> tord(T);
+        for (int t = 0; t < T; ++t) {
+            int32_t mn = std::min({s.tets[4*t], s.tets[4*t+1], s.tets[4*t+2], s.tets[4*t+3]});
+            tord[t] = {mn, t};
+        }
+        std::stable_sort(tord.begin(), tord.end());
+        std::vector<int32_t> nt(4 * T);
+        for (int nt_i = 0; nt_i < T; ++nt_i) {
+            int ot = tord[nt_i].second;
+            for (int k = 0; k < 4; ++k) nt[4*nt_i + k] = s.tets[4*ot + k];
+        }
+        s.tets.swap(nt);
+    } else if (!s.faces.empty()) {
+        int F = (int)s.faces.size() / 3;
+        std::vector<std::pair<int32_t, int32_t>> ford(F);
+        for (int f = 0; f < F; ++f) {
+            int32_t mn = std::min({s.faces[3*f], s.faces[3*f+1], s.faces[3*f+2]});
+            ford[f] = {mn, f};
+        }
+        std::stable_sort(ford.begin(), ford.end());
+        std::vector<int32_t> nf(3 * F);
+        for (int nf_i = 0; nf_i < F; ++nf_i) {
+            int of = ford[nf_i].second;
+            for (int k = 0; k < 3; ++k) nf[3*nf_i + k] = s.faces[3*of + k];
+        }
+        s.faces.swap(nf);
+    }
+}
+
 inline void finalize_cloth_model(SceneData& s, float density) {
+    morton_reorder_scene(s);
     s.V = (int)s.rest.size() / 3;
     s.F = (int)s.faces.size() / 3;
     s.is_tet = false;
@@ -366,6 +634,10 @@ inline void finalize_cloth_model(SceneData& s, float density) {
 
     build_contact_filters(s.V, s.faces, s.edges, s.filter_rings, s.stitch_idx, s.stitch_ratio,
                           s.vt_fo, s.vt_ft, s.ee_fo, s.ee_ft);
+    if (s.rest_exclusion_radius > 0.0f) {
+        add_rest_exclusions(s.V, s.rest, s.faces, s.edges, s.rest_exclusion_radius,
+                            s.vt_fo, s.vt_ft, s.ee_fo, s.ee_ft);
+    }
 }
 
 inline void finalize_tet_model(
@@ -373,6 +645,9 @@ inline void finalize_tet_model(
     const std::vector<float>& tet_density_opt = {},
     const std::vector<float>& tet_stiff_scale_opt = {}
 ) {
+    if (tet_density_opt.empty() && tet_stiff_scale_opt.empty()) {
+        morton_reorder_scene(s);
+    }
     s.V = (int)s.rest.size() / 3;
     s.T = (int)s.tets.size() / 4;
     s.is_tet = true;
@@ -485,6 +760,10 @@ inline void finalize_tet_model(
 
     build_contact_filters(s.V, s.faces, s.edges, s.filter_rings, {}, {},
                           s.vt_fo, s.vt_ft, s.ee_fo, s.ee_ft);
+    if (s.rest_exclusion_radius > 0.0f) {
+        add_rest_exclusions(s.V, s.rest, s.faces, s.edges, s.rest_exclusion_radius,
+                            s.vt_fo, s.vt_ft, s.ee_fo, s.ee_ft);
+    }
 }
 
 // =========================================================================
@@ -574,7 +853,7 @@ inline SceneData build_sphere(int max_steps_override = -1) {
     s.name = "sphere";
     s.tri_ke = 20.0f; s.tri_ka = 40.0f; s.edge_ke = 0.003f;
     s.body_friction = 0.6f; s.cloth_friction = 0.6f;
-    s.query_radius = 0.012f; s.use_dat = 1;
+    s.query_radius = 0.020f; s.use_dat = 1;
     s.default_iters = 6; s.nedo_iters = 15;
     s.total_substeps = (max_steps_override > 0) ? max_steps_override : 1800;
 
@@ -780,40 +1059,40 @@ inline SceneData build_garment_scene(const std::string& name, const std::string&
         density = 0.25f; s.tri_ke = 15.0f; s.tri_ka = 25.0f; s.edge_ke = 0.0005f;
         s.body_friction = 0.7f; s.cloth_friction = 0.8f;
         s.body_radius = 0.005f; s.body_stiffness = 2000.0f;
-        s.query_radius = 0.014f; s.filter_rings = 1; s.default_iters = 6; s.nedo_iters = 5;
+        s.query_radius = 0.008f; s.filter_rings = 1; s.default_iters = 8; s.nedo_iters = 5;
     } else if (name == "ballet") {
         density = 0.25f; s.tri_ke = 12.0f; s.tri_ka = 22.0f; s.edge_ke = 0.0015f;
         s.body_friction = 0.8f; s.cloth_friction = 0.8f;
         s.body_radius = 0.004f; s.query_radius = 0.007f; s.filter_rings = 2;
-        s.default_iters = 6; s.nedo_iters = 5;
+        s.default_iters = 15; s.nedo_iters = 5;
     } else if (name == "rumba") {
         density = 0.15f; s.tri_ke = 12.0f; s.tri_ka = 25.0f; s.edge_ke = 0.000004f;
         s.body_friction = 0.5f; s.cloth_friction = 0.6f;
         s.body_radius = 0.005f; s.body_stiffness = 2000.0f; s.cloth_radius = 0.001f;
         s.query_radius = 0.006f; s.filter_rings = 1; s.stitch_stiffness = 10.0f;
-        s.default_iters = 6; s.nedo_iters = 5; s.save_stride = 12;
+        s.default_iters = 5; s.nedo_iters = 5; s.save_stride = 12;
     } else if (name == "jump") {
         density = 0.2f; s.tri_ke = 12.0f; s.tri_ka = 20.0f; s.edge_ke = 0.0003f;
         s.body_friction = 0.3f; s.cloth_friction = 0.5f;
         s.body_radius = 0.008f; s.body_stiffness = 2000.0f;
-        s.query_radius = 0.010f; s.filter_rings = 1; s.default_iters = 6; s.nedo_iters = 5;
+        s.query_radius = 0.010f; s.filter_rings = 1; s.default_iters = 5; s.nedo_iters = 5;
     } else if (name == "franka") {
         density = 0.4f; s.tri_ke = 25.0f; s.tri_ka = 40.0f; s.edge_ke = 0.001f;
         s.body_friction = 0.8f; s.cloth_friction = 0.3f;
         s.body_radius = 0.008f; s.cloth_stiffness = 300.0f;
         s.query_radius = 0.007f; s.filter_rings = 1; hold_seconds = 2.0;
-        s.default_iters = 6; s.nedo_iters = 5;
+        s.default_iters = 5; s.nedo_iters = 5;
     } else if (name == "kick") {
         density = 0.2f; s.tri_ke = 22.0f; s.tri_ka = 41.0f; s.edge_ke = 0.001f;
-        s.query_radius = 0.015f; s.stitch_stiffness = 1000.0f; s.attach_stiffness = 1000.0f;
-        s.default_iters = 15; s.nedo_iters = 40; s.save_stride = 12;
+        s.query_radius = 0.020f; s.stitch_stiffness = 1000.0f; s.attach_stiffness = 1000.0f;
+        s.default_iters = 40; s.nedo_iters = 40; s.save_stride = 12;
     } else if (name == "breakdancing") {
         density = 0.2f; s.body_radius = 0.003f; s.cloth_friction = 0.6f;
-        s.query_radius = 0.015f; exclude_hands = true;
+        s.query_radius = 0.020f; s.attach_stiffness = 1000.0f; exclude_hands = true;
         s.default_iters = 8; s.nedo_iters = 15;
     } else if (name == "basketball") {
-        density = 0.2f; s.cloth_friction = 0.6f; s.query_radius = 0.015f;
-        exclude_hands = true; s.default_iters = 8; s.nedo_iters = 20;
+        density = 0.2f; s.cloth_friction = 0.6f; s.query_radius = 0.020f;
+        s.attach_stiffness = 1000.0f; exclude_hands = true; s.default_iters = 20; s.nedo_iters = 20;
     } else if (name == "twist") {
         density = 0.4f; s.tri_ke = 50.0f; s.tri_ka = 50.0f; s.edge_ke = 0.005f;
         s.body_friction = 0.2f; s.cloth_friction = 0.2f;
@@ -873,6 +1152,11 @@ inline SceneData build_garment_scene(const std::string& name, const std::string&
         return s;
     }
 
+    // Load attachment IDs BEFORE finalize_cloth_model so Morton reordering remaps them cleanly!
+    bool use_attach = (s.attach_stiffness > 0.0f && gar.has("cloth_vertex_ids"));
+    if (use_attach) {
+        s.attach_ids = gar.at("cloth_vertex_ids").as_i32();
+    }
     finalize_cloth_model(s, density);
 
     // Body mesh + motion sequence
@@ -896,8 +1180,7 @@ inline SceneData build_garment_scene(const std::string& name, const std::string&
     }
     s.init_body.assign(s.body_seq.begin(), s.body_seq.begin() + n_bv * 3);
 
-    if (gar.has("cloth_vertex_ids")) {
-        s.attach_ids = gar.at("cloth_vertex_ids").as_i32();
+    if (use_attach) {
         auto abids = gar.at("body_vertex_ids").as_i32();
         auto abary = gar.at("barycentric").as_f32();
         auto aoff  = gar.at("local_offset").as_f32();
@@ -924,7 +1207,7 @@ inline SceneData build_teapot_scene(bool random_init, const std::string& data_di
     s.damping_rate = random_init ? 6.0f : 8.0f;
     s.body_stiffness = 0.0f; s.cloth_stiffness = 0.0f;
     s.use_dat = 0;
-    s.default_iters = random_init ? 15 : 5;
+    s.default_iters = random_init ? 30 : 5;
     s.nedo_iters = random_init ? 30 : 5;
     s.save_stride = random_init ? 10 : 4;
     s.total_substeps = (max_steps_override > 0) ? max_steps_override : (random_init ? 600 : 480);
@@ -961,8 +1244,9 @@ inline SceneData build_squishy_ball_scene(const std::string& data_dir, int max_s
     s.gravity = 9.81f;
     s.body_radius = 0.002f; s.body_stiffness = 1000.0f; s.body_friction = 0.6f;
     s.cloth_radius = 0.002f; s.cloth_stiffness = 1000.0f; s.cloth_friction = 0.6f;
-    s.query_radius = 0.005f; s.use_dat = 1; s.predictor_gravity = 1;
-    s.default_iters = 8; s.nedo_iters = 15;
+    s.query_radius = 0.005f; s.rest_exclusion_radius = 0.0025f;
+    s.use_dat = 1; s.predictor_gravity = 1;
+    s.default_iters = 15; s.nedo_iters = 15;
     s.total_substeps = (max_steps_override > 0) ? max_steps_override : 600;
 
     auto f = npz::load(data_dir + "/squishy-ball/ball_e10.npz");
@@ -1001,10 +1285,10 @@ inline SceneData build_squishy_ball_scene(const std::string& data_dir, int max_s
     s.init_pos = s.rest;
     finalize_tet_model(s, 1000.0f, 100000.0f, 0.4f, true);
 
-    // Static ground box
+    // Static ground box (unsubdivided, matching NeDO examples/scenes.py)
     std::vector<V3> gr_v;
     std::vector<int32_t> gr_f;
-    make_box(3.0, 0.5, 3.0, 1, -0.25, gr_v, gr_f);
+    make_box(3.0, 0.5, 3.0, 0, -0.25, gr_v, gr_f);
     s.n_bverts = (int)gr_v.size();
     s.init_body.resize(3 * s.n_bverts);
     for (int i = 0; i < s.n_bverts; ++i) {

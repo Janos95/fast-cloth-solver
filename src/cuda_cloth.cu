@@ -16,6 +16,7 @@ namespace nedo_cuda {
     cudaError_t err__ = (call); \
     if (err__ != cudaSuccess) { \
         fprintf(stderr, "CUDA error %s at %s:%d\n", cudaGetErrorString(err__), __FILE__, __LINE__); \
+        std::exit(1); \
     } \
 } while (0)
 
@@ -167,12 +168,6 @@ __device__ __forceinline__ int upper_tri_idx(int a, int b) {
 }
 
 __device__ __forceinline__ float warp_sum_f(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFF, v, off);
-    return v;
-}
-
-__device__ __forceinline__ double warp_sum_d(double v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFF, v, off);
     return v;
@@ -469,12 +464,15 @@ void se3_commit_kernel(EngineState S) {
 // =========================================================================
 
 __global__ __launch_bounds__(256, 4)
-void nb_prep_build_kernel(EngineState S, const Vec3* c_pos, int set_has_prev) {
+void nb_prep_build_kernel(EngineState S, const Vec3* c_pos) {
+    __shared__ int s_use_prev;
+    if (threadIdx.x == 0) s_use_prev = (S.outer_counts[4] != 0) ? 1 : 0;
+    __syncthreads();
+    bool use_prev = (s_use_prev != 0);
+
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    bool use_prev = (S.outer_counts[4] != 0);
     if (i == 0) {
         S.outer_counts[3] = 1; // nb_valid = 1
-        if (set_has_prev) S.outer_counts[4] = 1;
         S.sub_counts[0] = 0; S.sub_counts[1] = 0;
         S.sub_counts[2] = 0; S.sub_counts[3] = 0;
     }
@@ -504,7 +502,7 @@ void nb_prep_expand_kernel(EngineState S, const Vec3* c_pos) {
         float moved = length(cp - ld_vec3(S.sub_ref, i));
         float r = S.r_v[i];
         if (moved >= r * 0.70f) {
-            r = fminf(S.dat_radius, fmaxf(r * 2.5f, moved * 2.0f + 0.0008f));
+            r = fminf(S.dat_radius, fmaxf(r * 3.0f, moved * 2.2f + 0.0010f));
         }
         st_vec3(S.sub_ref, i, cp);
         st_vec3(S.sub_ref_base, i, cp);
@@ -631,11 +629,12 @@ void nb_compact_ee_kernel(EngineState S) {
     }
 }
 
-__global__ void nb_clamp_counts_kernel(EngineState S) {
-    if (S.sub_counts[0] > S.vt_cap) S.sub_counts[0] = S.vt_cap;
-    if (S.sub_counts[1] > S.ee_cap) S.sub_counts[1] = S.ee_cap;
-    if (S.sub_counts[2] > S.vt_cap) S.sub_counts[2] = S.vt_cap;
-    if (S.sub_counts[3] > S.ee_cap) S.sub_counts[3] = S.ee_cap;
+__global__ void nb_clamp_counts_kernel(EngineState S, int set_has_prev) {
+    if (set_has_prev) S.outer_counts[4] = 1;
+    if (S.sub_counts[0] > S.vt_cap) { S.sub_counts[0] = S.vt_cap; atomicOr(&S.outer_counts[5], 1); }
+    if (S.sub_counts[1] > S.ee_cap) { S.sub_counts[1] = S.ee_cap; atomicOr(&S.outer_counts[5], 1); }
+    if (S.sub_counts[2] > S.vt_cap) { S.sub_counts[2] = S.vt_cap; atomicOr(&S.outer_counts[5], 1); }
+    if (S.sub_counts[3] > S.ee_cap) { S.sub_counts[3] = S.ee_cap; atomicOr(&S.outer_counts[5], 1); }
 }
 
 // =========================================================================
@@ -834,22 +833,6 @@ __global__ void iter_post_dat_cond_kernel(
     cudaGraphSetConditional(h_sw, sw);
 }
 
-__global__ __launch_bounds__(256, 4)
-void apply_nodat_and_loop_cond_kernel(
-    EngineState S, const StepRuntime* rt, cudaGraphConditionalHandle h_iter_while
-) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i == 0) {
-        int done_iters = S.lbfgs_si[0];
-        bool stop = (done_iters >= rt->max_iters) ||
-                    (rt->early_exit_tol > 0.0f && done_iters >= 2 && (0.5f * S.lbfgs_coeffs[14]) < rt->early_exit_tol);
-        cudaGraphSetConditional(h_iter_while, stop ? 0u : 1u);
-    }
-    if (i < S.V) {
-        st_vec3(S.cand, i, ld_vec3(S.cand, i) + ld_vec3(S.dat_disp, i));
-    }
-}
-
 // =========================================================================
 // 3-Stream High-Occupancy Gradient + 3x3 Block-Diagonal Hessian Kernels
 // =========================================================================
@@ -942,68 +925,84 @@ void build_contact_aabbs_kernel(EngineState S) {
 }
 
 __global__ __launch_bounds__(256, 4)
-void stretch_grad_kernel(EngineState S) {
-    int f = blockIdx.x * blockDim.x + threadIdx.x;
-    if (f >= S.F) return;
-    int i0 = __ldg(S.faces + 3*f), i1 = __ldg(S.faces + 3*f + 1), i2 = __ldg(S.faces + 3*f + 2);
-    Vec3 p0 = ld_vec3_ro(S.cand, i0), p1 = ld_vec3_ro(S.cand, i1), p2 = ld_vec3_ro(S.cand, i2);
-    Vec3 a = p1 - p0, b = p2 - p0;
-    float d00 = __ldg(S.dm_inv + 4*f), d01 = __ldg(S.dm_inv + 4*f + 1);
-    float d10 = __ldg(S.dm_inv + 4*f + 2), d11 = __ldg(S.dm_inv + 4*f + 3);
-    Vec3 f0 = a * d00 + b * d10;
-    Vec3 f1 = a * d01 + b * d11;
-    Vec3 cr = cross(f0, f1);
-    float det = dot(cr, cr);
-    float ratio = sqrtf(fmaxf(det, 1e-20f));
-    float deriv = (det < 1e-20f) ? S.slope : ((S.bulk * (ratio - 1.0f) - S.mu) / (2.0f * ratio));
-    float af = __ldg(S.face_area + f);
-    Vec3 P0 = (f0 * S.mu + cross(f1, cr) * (2.0f * deriv)) * af;
-    Vec3 P1 = (f1 * S.mu + cross(cr, f0) * (2.0f * deriv)) * af;
-    Vec3 g1 = P0 * d00 + P1 * d01;
-    Vec3 g2 = P0 * d10 + P1 * d11;
-    atomicAddVec3(S.grad, i0, -(g1 + g2));
-    atomicAddVec3(S.grad, i1, g1);
-    atomicAddVec3(S.grad, i2, g2);
-    if (ratio > 2.0f) {
-        float ex = af * S.bulk * (ratio - 1.5f);
-        float w1 = d00*d00 + d01*d01, w2 = d10*d10 + d11*d11;
-        float w0 = (d00+d10)*(d00+d10) + (d01+d11)*(d01+d11);
-        float* h0 = S.hdiag + i0 * 6; atomicAdd(h0, ex*w0); atomicAdd(h0+1, ex*w0); atomicAdd(h0+2, ex*w0);
-        float* h1 = S.hdiag + i1 * 6; atomicAdd(h1, ex*w1); atomicAdd(h1+1, ex*w1); atomicAdd(h1+2, ex*w1);
-        float* h2 = S.hdiag + i2 * 6; atomicAdd(h2, ex*w2); atomicAdd(h2+1, ex*w2); atomicAdd(h2+2, ex*w2);
+void cloth_elastic_grad_kernel(EngineState S, int fblk, int hblk) {
+    int blk = blockIdx.x;
+    if (blk < fblk) {
+        int f = blk * 256 + threadIdx.x;
+        if (f >= S.F) return;
+        int i0 = __ldg(S.faces + 3*f), i1 = __ldg(S.faces + 3*f + 1), i2 = __ldg(S.faces + 3*f + 2);
+        Vec3 p0 = ld_vec3_ro(S.cand, i0), p1 = ld_vec3_ro(S.cand, i1), p2 = ld_vec3_ro(S.cand, i2);
+        Vec3 a = p1 - p0, b = p2 - p0;
+        float d00 = __ldg(S.dm_inv + 4*f), d01 = __ldg(S.dm_inv + 4*f + 1);
+        float d10 = __ldg(S.dm_inv + 4*f + 2), d11 = __ldg(S.dm_inv + 4*f + 3);
+        Vec3 f0 = a * d00 + b * d10;
+        Vec3 f1 = a * d01 + b * d11;
+        Vec3 cr = cross(f0, f1);
+        float det = dot(cr, cr);
+        float ratio = sqrtf(fmaxf(det, 1e-20f));
+        float deriv = (det < 1e-20f) ? S.slope : ((S.bulk * (ratio - 1.0f) - S.mu) / (2.0f * ratio));
+        float af = __ldg(S.face_area + f);
+        Vec3 P0 = (f0 * S.mu + cross(f1, cr) * (2.0f * deriv)) * af;
+        Vec3 P1 = (f1 * S.mu + cross(cr, f0) * (2.0f * deriv)) * af;
+        Vec3 g1 = P0 * d00 + P1 * d01;
+        Vec3 g2 = P0 * d10 + P1 * d11;
+        atomicAddVec3(S.grad, i0, -(g1 + g2));
+        atomicAddVec3(S.grad, i1, g1);
+        atomicAddVec3(S.grad, i2, g2);
+        if (ratio > 2.0f) {
+            float ex = af * S.bulk * (ratio - 1.5f);
+            float w1 = d00*d00 + d01*d01, w2 = d10*d10 + d11*d11;
+            float w0 = (d00+d10)*(d00+d10) + (d01+d11)*(d01+d11);
+            float* h0 = S.hdiag + i0 * 6; atomicAdd(h0, ex*w0); atomicAdd(h0+1, ex*w0); atomicAdd(h0+2, ex*w0);
+            float* h1 = S.hdiag + i1 * 6; atomicAdd(h1, ex*w1); atomicAdd(h1+1, ex*w1); atomicAdd(h1+2, ex*w1);
+            float* h2 = S.hdiag + i2 * 6; atomicAdd(h2, ex*w2); atomicAdd(h2+1, ex*w2); atomicAdd(h2+2, ex*w2);
+        }
+    } else if (blk < fblk + hblk) {
+        int h = (blk - fblk) * 256 + threadIdx.x;
+        if (h >= S.H) return;
+        int i0 = __ldg(S.hinges + 4*h), i1 = __ldg(S.hinges + 4*h + 1);
+        int i2 = __ldg(S.hinges + 4*h + 2), i3 = __ldg(S.hinges + 4*h + 3);
+        Vec3 x0 = ld_vec3_ro(S.cand, i0), x1 = ld_vec3_ro(S.cand, i1);
+        Vec3 x2 = ld_vec3_ro(S.cand, i2), x3 = ld_vec3_ro(S.cand, i3);
+        Vec3 a = x2 - x0, b = x3 - x0, c = x3 - x1, d = x2 - x1, e = x3 - x2;
+        Vec3 f1 = cross(a, b), f2 = cross(c, d);
+        float al = length(f1), bl = length(f2), el = length(e);
+        if (al < 1e-6f || bl < 1e-6f || el < 1e-6f) return;
+        float ial = 1.0f / al, ibl = 1.0f / bl, iel = 1.0f / el;
+        Vec3 n1 = f1 * ial, n2 = f2 * ibl, t = e * iel;
+        Vec3 cr = cross(n1, n2);
+        float cos_a = dot(n1, n2), sin_a = dot(t, cr);
+        float ang = fast_atan2f(sin_a, cos_a);
+        float sc = __ldg(S.bend_weight + h) * ang / fmaxf(cos_a * cos_a + sin_a * sin_a, 1e-30f);
+        float dc = -sin_a * sc, ds = cos_a * sc;
+        Vec3 r1 = n2 * dc + cross(n2, t) * ds;
+        Vec3 g1 = (r1 - n1 * dot(n1, r1)) * ial;
+        Vec3 r2 = n1 * dc + cross(t, n1) * ds;
+        Vec3 g2 = (r2 - n2 * dot(n2, r2)) * ibl;
+        Vec3 re = cr * ds;
+        Vec3 ge = (re - t * dot(t, re)) * iel;
+        Vec3 ga = cross(b, g1), gb = cross(g1, a), gc = cross(d, g2), gd = cross(g2, c);
+        atomicAddVec3(S.grad, i0, -(ga + gb));
+        atomicAddVec3(S.grad, i1, -(gc + gd));
+        atomicAddVec3(S.grad, i2, ga + gd - ge);
+        atomicAddVec3(S.grad, i3, gb + gc + ge);
+    } else {
+        int i = (blk - fblk - hblk) * 256 + threadIdx.x;
+        if (i < S.n_stitches) {
+            int i0 = S.stitch_idx[3*i], i1 = S.stitch_idx[3*i+1], i2 = S.stitch_idx[3*i+2];
+            float r = S.stitch_ratio[i];
+            Vec3 target = ld_vec3(S.cand, i1) * (1.0f - r) + ld_vec3(S.cand, i2) * r;
+            Vec3 g = (ld_vec3(S.cand, i0) - target) * S.stitch_stiffness;
+            atomicAddVec3(S.grad, i0, g);
+            atomicAddVec3(S.grad, i1, g * (r - 1.0f));
+            atomicAddVec3(S.grad, i2, g * (-r));
+        }
+        if (i < S.n_attach && S.attach_targets != nullptr) {
+            int aid = S.attach_ids[i];
+            Vec3 g = (ld_vec3(S.cand, aid) - ld_vec3(S.attach_targets, i)) * S.attach_stiffness;
+            atomicAddVec3(S.grad, aid, g);
+        }
     }
-}
-
-__global__ __launch_bounds__(256, 4)
-void bend_grad_kernel(EngineState S) {
-    int h = blockIdx.x * blockDim.x + threadIdx.x;
-    if (h >= S.H) return;
-    int i0 = __ldg(S.hinges + 4*h), i1 = __ldg(S.hinges + 4*h + 1);
-    int i2 = __ldg(S.hinges + 4*h + 2), i3 = __ldg(S.hinges + 4*h + 3);
-    Vec3 x0 = ld_vec3_ro(S.cand, i0), x1 = ld_vec3_ro(S.cand, i1);
-    Vec3 x2 = ld_vec3_ro(S.cand, i2), x3 = ld_vec3_ro(S.cand, i3);
-    Vec3 a = x2 - x0, b = x3 - x0, c = x3 - x1, d = x2 - x1, e = x3 - x2;
-    Vec3 f1 = cross(a, b), f2 = cross(c, d);
-    float al = length(f1), bl = length(f2), el = length(e);
-    if (al < 1e-6f || bl < 1e-6f || el < 1e-6f) return;
-    float ial = 1.0f / al, ibl = 1.0f / bl, iel = 1.0f / el;
-    Vec3 n1 = f1 * ial, n2 = f2 * ibl, t = e * iel;
-    Vec3 cr = cross(n1, n2);
-    float cos_a = dot(n1, n2), sin_a = dot(t, cr);
-    float ang = fast_atan2f(sin_a, cos_a);
-    float sc = __ldg(S.bend_weight + h) * ang / fmaxf(cos_a * cos_a + sin_a * sin_a, 1e-30f);
-    float dc = -sin_a * sc, ds = cos_a * sc;
-    Vec3 r1 = n2 * dc + cross(n2, t) * ds;
-    Vec3 g1 = (r1 - n1 * dot(n1, r1)) * ial;
-    Vec3 r2 = n1 * dc + cross(t, n1) * ds;
-    Vec3 g2 = (r2 - n2 * dot(n2, r2)) * ibl;
-    Vec3 re = cr * ds;
-    Vec3 ge = (re - t * dot(t, re)) * iel;
-    Vec3 ga = cross(b, g1), gb = cross(g1, a), gc = cross(d, g2), gd = cross(g2, c);
-    atomicAddVec3(S.grad, i0, -(ga + gb));
-    atomicAddVec3(S.grad, i1, -(gc + gd));
-    atomicAddVec3(S.grad, i2, ga + gd - ge);
-    atomicAddVec3(S.grad, i3, gb + gc + ge);
 }
 
 __global__ __launch_bounds__(256, 4)
@@ -1034,7 +1033,8 @@ void tet_grad_hdiag_kernel(EngineState S) {
     Vec3 c2 = cross(f0, f1);
 
     float mu = S.tet_mu, lam = S.tet_lam;
-    float pressure = lam * (dot(f0, c0) - 1.0f - mu / lam);
+    float J = dot(f0, c0);
+    float pressure = lam * (J - 1.0f - mu / lam);
     float vt = __ldg(S.tet_vol + t);
     Vec3 p0 = (f0 * mu + c0 * pressure) * vt;
     Vec3 p1 = (f1 * mu + c1 * pressure) * vt;
@@ -1140,7 +1140,7 @@ void cloth_ee_grad_kernel(EngineState S) {
 }
 
 // =========================================================================
-// Zero-Stack, 100%-Occupancy CB-LBFGS (Reduce -> FP64 6x6 Solve -> Apply+DAT Init)
+// Zero-Stack CB-LBFGS (Reduce -> FP32 6x6 Solve -> Apply+DAT Init)
 // =========================================================================
 
 __global__ __launch_bounds__(256, 4)
@@ -1220,7 +1220,10 @@ void cblbfgs_reduce_kernel(EngineState S) {
 
 __global__ __launch_bounds__(256)
 void cblbfgs_finish_solve_kernel(EngineState S) {
-    int iter_in_step = S.lbfgs_si[0];
+    __shared__ int s_iter_in_step;
+    if (threadIdx.x == 0) s_iter_in_step = S.lbfgs_si[0];
+    __syncthreads();
+    int iter_in_step = s_iter_in_step;
     if (iter_in_step == 0) {
         if (threadIdx.x == 0) {
             S.lbfgs_si[0] = 1;
@@ -1382,6 +1385,61 @@ void cblbfgs_finish_solve_kernel(EngineState S) {
         }
         S.lbfgs_coeffs[12] = gamma;
         S.lbfgs_coeffs[13] = -step_scale;
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void cblbfgs_apply_nodat_kernel(
+    EngineState S, const StepRuntime* rt, cudaGraphConditionalHandle h_iter_while
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i == 0) {
+        int done_iters = S.lbfgs_si[0];
+        bool stop = (done_iters >= rt->max_iters) ||
+                    (rt->early_exit_tol > 0.0f && done_iters >= 2 && (0.5f * S.lbfgs_coeffs[14]) < rt->early_exit_tol);
+        cudaGraphSetConditional(h_iter_while, stop ? 0u : 1u);
+    }
+    if (i >= S.V) return;
+
+    int cnt = S.lbfgs_si[1];
+    int write_slot = S.lbfgs_si[8];
+    float gamma = S.lbfgs_coeffs[12];
+    float neg_scale = S.lbfgs_coeffs[13];
+    float mvd = S.max_vert_disp, mvd2 = mvd * mvd;
+
+    bool free_v = (S.pinned[i] == 0);
+    Vec3 xi = ld_vec3(S.cand, i);
+    Vec3 gi = free_v ? ld_vec3(S.grad, i) : Vec3(0.0f);
+    if (write_slot >= 0) {
+        Vec3 sn = free_v ? (xi - ld_vec3(S.x_prev, i)) : Vec3(0.0f);
+        Vec3 yn = free_v ? (gi - ld_vec3(S.g_prev, i)) : Vec3(0.0f);
+        st_vec3(S.s_buf + write_slot * S.V, i, sn);
+        st_vec3(S.y_buf + write_slot * S.V, i, yn);
+    }
+    st_vec3(S.x_prev, i, xi);
+    st_vec3(S.g_prev, i, gi);
+
+    if (free_v) {
+        Vec3 q = gi, sc(0.0f);
+        if (cnt > 0) {
+            #pragma unroll
+            for (int slot = 0; slot < 6; ++slot) {
+                float cs = S.lbfgs_coeffs[slot];
+                float cy = S.lbfgs_coeffs[6 + slot];
+                if (cs != 0.0f || cy != 0.0f) {
+                    q += ld_vec3(S.y_buf + slot * S.V, i) * cy;
+                    sc += ld_vec3(S.s_buf + slot * S.V, i) * cs;
+                }
+            }
+        }
+        Sym3 hi = ld_sym3(S.hdiag, i), inv;
+        inv_sym3(hi, inv);
+        Vec3 u = (mul_sym3(inv, q) * gamma + sc) * neg_scale;
+        if (mvd > 0.0f) {
+            float u2 = length_sq(u);
+            if (u2 > mvd2) u *= (mvd * rsqrtf(u2));
+        }
+        st_vec3(S.cand, i, xi + u);
     }
 }
 
@@ -1639,7 +1697,7 @@ public:
     ~CudaClothEngine() { destroy(); }
 
     // Helper: capture 2-stream concurrent narrowband compaction (assumes nb_prep already ran on sA)
-    void emit_nb_compact_streams() {
+    void emit_nb_compact_streams(int set_has_prev = 0) {
         int fblk = (S.F + 255) / 256;
         int eblk = (S.E + 255) / 256;
         CUDA_CHECK(cudaEventRecord(ev1, sA));
@@ -1658,7 +1716,7 @@ public:
 
         CUDA_CHECK(cudaEventRecord(ev2, sB));
         CUDA_CHECK(cudaStreamWaitEvent(sA, ev2, 0));
-        nb_clamp_counts_kernel<<<1, 1, 0, sA>>>(S);
+        nb_clamp_counts_kernel<<<1, 1, 0, sA>>>(S, set_has_prev);
     }
 
     // Helper: emit full 2-stream concurrent outer hash (VT || EE) + narrowband build into GraphSeq
@@ -1714,16 +1772,16 @@ public:
             CUDA_CHECK(cudaStreamWaitEvent(sA, ev2, 0));
 
             // Immediately build narrowband at x_ptr!
-            nb_prep_build_kernel<<<vblk, 256, 0, sA>>>(S, x_ptr, 0);
-            emit_nb_compact_streams();
+            nb_prep_build_kernel<<<vblk, 256, 0, sA>>>(S, x_ptr);
+            emit_nb_compact_streams(0);
         });
     }
 
     void emit_build_narrowband(GraphSeq& g, const Vec3* c_pos, int set_has_prev) {
         int vblk = (S.V + 255) / 256;
         g.capture([&]() {
-            nb_prep_build_kernel<<<vblk, 256, 0, sA>>>(S, c_pos, set_has_prev);
-            emit_nb_compact_streams();
+            nb_prep_build_kernel<<<vblk, 256, 0, sA>>>(S, c_pos);
+            emit_nb_compact_streams(set_has_prev);
         });
     }
 
@@ -1731,7 +1789,7 @@ public:
         int vblk = (S.V + 255) / 256;
         g.capture([&]() {
             nb_prep_expand_kernel<<<vblk, 256, 0, sA>>>(S, c_pos);
-            emit_nb_compact_streams();
+            emit_nb_compact_streams(0);
         });
     }
 
@@ -1934,52 +1992,66 @@ public:
             // ONE continuous 3-stream capture for ENTIRE iteration:
             //   3-Stream Grad+HDiag -> Zero-Stack CB-LBFGS -> 2-Stream Narrowband DAT -> Apply!
             g_it.capture([&]() {
-                // Fork: Stream A (vertex_grad_hdiag) || Stream B (build_contact_aabbs)
-                CUDA_CHECK(cudaEventRecord(ev1, sA));
-                CUDA_CHECK(cudaStreamWaitEvent(sB, ev1, 0));
+                bool has_self_c = (S.cloth_stiffness > 0.0f && (S.F + S.E) > 0);
+                if (has_self_c) {
+                    // Fork: Stream A (vertex_grad_hdiag) || Stream B (build_contact_aabbs)
+                    CUDA_CHECK(cudaEventRecord(ev1, sA));
+                    CUDA_CHECK(cudaStreamWaitEvent(sB, ev1, 0));
 
-                vertex_grad_hdiag_kernel<<<vblk, 256, 0, sA>>>(S);
-                CUDA_CHECK(cudaEventRecord(ev2, sA)); // ev2 = vertex_grad done
+                    vertex_grad_hdiag_kernel<<<vblk, 256, 0, sA>>>(S);
+                    CUDA_CHECK(cudaEventRecord(ev2, sA)); // ev2 = vertex_grad done
 
-                if (S.cloth_stiffness > 0.0f && (S.F + S.E) > 0) {
                     build_contact_aabbs_kernel<<<feblk, 256, 0, sB>>>(S);
-                }
-                CUDA_CHECK(cudaEventRecord(ev3, sB)); // ev3 = contact_aabbs done
+                    CUDA_CHECK(cudaEventRecord(ev3, sB)); // ev3 = contact_aabbs done
 
-                // 3-Way Fan-Out:
-                if (S.n_tets > 0) {
-                    tet_grad_hdiag_kernel<<<(S.n_tets + 255) / 256, 256, 0, sA>>>(S);
+                    // 3-Way Fan-Out:
+                    if (S.n_tets > 0) {
+                        tet_grad_hdiag_kernel<<<(S.n_tets + 255) / 256, 256, 0, sA>>>(S);
+                        if (S.n_stitches > 0 || S.n_attach > 0) {
+                            int n_sa = std::max(S.n_stitches, S.n_attach);
+                            stitch_attach_grad_kernel<<<(n_sa + 255) / 256, 256, 0, sA>>>(S);
+                        }
+                    } else {
+                        int n_sa = std::max(S.n_stitches, S.n_attach);
+                        int sablk = (n_sa > 0) ? ((n_sa + 255) / 256) : 0;
+                        int tot_blk = fblk + hblk + sablk;
+                        if (tot_blk > 0) cloth_elastic_grad_kernel<<<tot_blk, 256, 0, sA>>>(S, fblk, hblk);
+                    }
+
+                    CUDA_CHECK(cudaStreamWaitEvent(sB, ev2, 0));
+                    if (S.E > 0) cloth_ee_grad_kernel<<<dyn_blocks, 256, 0, sB>>>(S);
+                    CUDA_CHECK(cudaEventRecord(ev1, sB));
+
+                    CUDA_CHECK(cudaStreamWaitEvent(sC, ev2, 0));
+                    CUDA_CHECK(cudaStreamWaitEvent(sC, ev3, 0));
+                    if (S.F > 0) cloth_vt_grad_kernel<<<dyn_blocks, 256, 0, sC>>>(S);
+                    CUDA_CHECK(cudaEventRecord(ev4, sC));
+
+                    CUDA_CHECK(cudaStreamWaitEvent(sA, ev1, 0));
+                    CUDA_CHECK(cudaStreamWaitEvent(sA, ev4, 0));
                 } else {
-                    if (S.F > 0) stretch_grad_kernel<<<fblk, 256, 0, sA>>>(S);
-                    if (S.H > 0) bend_grad_kernel<<<hblk, 256, 0, sA>>>(S);
+                    // Pure linear path for contact-free scenes (zero empty event forks/joins!)
+                    vertex_grad_hdiag_kernel<<<vblk, 256, 0, sA>>>(S);
+                    if (S.n_tets > 0) {
+                        tet_grad_hdiag_kernel<<<(S.n_tets + 255) / 256, 256, 0, sA>>>(S);
+                        if (S.n_stitches > 0 || S.n_attach > 0) {
+                            int n_sa = std::max(S.n_stitches, S.n_attach);
+                            stitch_attach_grad_kernel<<<(n_sa + 255) / 256, 256, 0, sA>>>(S);
+                        }
+                    } else {
+                        int n_sa = std::max(S.n_stitches, S.n_attach);
+                        int sablk = (n_sa > 0) ? ((n_sa + 255) / 256) : 0;
+                        int tot_blk = fblk + hblk + sablk;
+                        if (tot_blk > 0) cloth_elastic_grad_kernel<<<tot_blk, 256, 0, sA>>>(S, fblk, hblk);
+                    }
                 }
-                if (S.n_stitches > 0 || S.n_attach > 0) {
-                    int n_sa = std::max(S.n_stitches, S.n_attach);
-                    stitch_attach_grad_kernel<<<(n_sa + 255) / 256, 256, 0, sA>>>(S);
-                }
-
-                CUDA_CHECK(cudaStreamWaitEvent(sB, ev2, 0));
-                if (S.cloth_stiffness > 0.0f && S.E > 0) {
-                    cloth_ee_grad_kernel<<<dyn_blocks, 256, 0, sB>>>(S);
-                }
-                CUDA_CHECK(cudaEventRecord(ev1, sB));
-
-                CUDA_CHECK(cudaStreamWaitEvent(sC, ev2, 0));
-                CUDA_CHECK(cudaStreamWaitEvent(sC, ev3, 0));
-                if (S.cloth_stiffness > 0.0f && S.F > 0) {
-                    cloth_vt_grad_kernel<<<dyn_blocks, 256, 0, sC>>>(S);
-                }
-                CUDA_CHECK(cudaEventRecord(ev4, sC));
-
-                CUDA_CHECK(cudaStreamWaitEvent(sA, ev1, 0));
-                CUDA_CHECK(cudaStreamWaitEvent(sA, ev4, 0));
 
                 // Zero-stack CB-LBFGS (Reduce -> Parallel FP32 6x6 Solve -> Apply + DAT Init)
                 cblbfgs_reduce_kernel<<<S.n_lbfgs_blocks, 256, 0, sA>>>(S);
                 cblbfgs_finish_solve_kernel<<<1, 256, 0, sA>>>(S);
-                cblbfgs_apply_dat_init_kernel<<<vblk, 256, 0, sA>>>(S, use_dat);
 
                 if (use_dat) {
+                    cblbfgs_apply_dat_init_kernel<<<vblk, 256, 0, sA>>>(S, 1);
                     // Direct 2-stream DAT (ZERO conditional node flush; kernels early-return when count==0!)
                     CUDA_CHECK(cudaEventRecord(ev1, sA));
                     CUDA_CHECK(cudaStreamWaitEvent(sB, ev1, 0));
@@ -1997,7 +2069,7 @@ public:
                     dat_apply_kernel<<<vblk, 256, 0, sA>>>(S, S.cand, S.cand, 1, 0);
                     iter_post_dat_cond_kernel<<<1, 1, 0, sA>>>(S, d_rt, h_it_sw, h_iter_while);
                 } else {
-                    apply_nodat_and_loop_cond_kernel<<<vblk, 256, 0, sA>>>(S, d_rt, h_iter_while);
+                    cblbfgs_apply_nodat_kernel<<<vblk, 256, 0, sA>>>(S, d_rt, h_iter_while);
                 }
             });
 
@@ -2153,35 +2225,48 @@ public:
         S.n_tets = 0; S.n_surf_v = 0; S.predictor_gravity = 0;
         S.surf_verts = nullptr; S.tets = nullptr; S.tet_dm_inv = nullptr; S.tet_vol = nullptr;
 
-        // Generous pair capacities (zero overflow even on 30K+ vertex dense meshes at rq=0.020!)
-        S.vt_cap = std::max(1572864, 48 * v_cnt);
-        S.ee_cap = std::max(3145728, 64 * e_cnt);
-        S.outer_ref = d_alloc<Vec3>(v_cnt);
-        S.outer_ref_base = d_alloc<Vec3>(v_cnt);
-        S.outer_vt = d_alloc<PairI32>(S.vt_cap);
-        S.outer_ee = d_alloc<PairI32>(S.ee_cap);
         S.outer_counts = d_alloc<int32_t>(8);
         CUDA_CHECK(cudaMemset(S.outer_counts, 0, 8 * sizeof(int32_t)));
-
-        // Dedicated VT and EE spatial hash scratch for 100% concurrent hashing!
-        alloc_hash_slot(h_vt, std::max(1, f_cnt));
-        alloc_hash_slot(h_ee, std::max(1, e_cnt));
-
-        // Narrowband & DAT scratch
-        S.sub_ref = d_alloc<Vec3>(v_cnt);
-        S.sub_ref_base = d_alloc<Vec3>(v_cnt);
-        S.prev_post_pred = d_alloc<Vec3>(v_cnt);
-        S.r_v = d_alloc<float>(v_cnt);
-        S.nb_f = d_alloc<AABB6>(f_cnt); S.nb_e = d_alloc<AABB6>(e_cnt);
-        S.dat_vt = d_alloc<PairI32>(S.vt_cap); S.dat_ee = d_alloc<PairI32>(S.ee_cap);
-        S.grad_vt = d_alloc<PairI32>(S.vt_cap); S.grad_ee = d_alloc<PairI32>(S.ee_cap);
         S.sub_counts = d_alloc<int32_t>(4);
         CUDA_CHECK(cudaMemset(S.sub_counts, 0, 4 * sizeof(int32_t)));
 
-        S.c_v = d_alloc<AABB6>(v_cnt); S.c_f = d_alloc<AABB6>(f_cnt); S.c_e = d_alloc<AABB6>(e_cnt);
+        bool need_self_contact = (use_dat != 0 || S.cloth_stiffness > 0.0f);
+        if (need_self_contact) {
+            S.vt_cap = std::max(2621440, 64 * v_cnt);
+            S.ee_cap = std::max(5242880, 96 * e_cnt);
+            S.outer_ref = d_alloc<Vec3>(v_cnt);
+            S.outer_ref_base = d_alloc<Vec3>(v_cnt);
+            S.outer_vt = d_alloc<PairI32>(S.vt_cap);
+            S.outer_ee = d_alloc<PairI32>(S.ee_cap);
+
+            // Dedicated VT and EE spatial hash scratch for concurrent hashing
+            alloc_hash_slot(h_vt, std::max(1, f_cnt));
+            alloc_hash_slot(h_ee, std::max(1, e_cnt));
+
+            // Narrowband & DAT scratch
+            S.sub_ref = d_alloc<Vec3>(v_cnt);
+            S.sub_ref_base = d_alloc<Vec3>(v_cnt);
+            S.prev_post_pred = d_alloc<Vec3>(v_cnt);
+            CUDA_CHECK(cudaMemset(S.prev_post_pred, 0, v_cnt * sizeof(Vec3)));
+            S.r_v = d_alloc<float>(v_cnt);
+            S.nb_f = d_alloc<AABB6>(f_cnt); S.nb_e = d_alloc<AABB6>(e_cnt);
+            S.dat_vt = d_alloc<PairI32>(S.vt_cap); S.dat_ee = d_alloc<PairI32>(S.ee_cap);
+            S.grad_vt = d_alloc<PairI32>(S.vt_cap); S.grad_ee = d_alloc<PairI32>(S.ee_cap);
+            S.c_v = d_alloc<AABB6>(v_cnt); S.c_f = d_alloc<AABB6>(f_cnt); S.c_e = d_alloc<AABB6>(e_cnt);
+            S.se3_buf = d_alloc<float>(16); S.se3_fbuf = d_alloc<float>(20);
+        } else {
+            S.vt_cap = 0; S.ee_cap = 0;
+            S.outer_ref = nullptr; S.outer_ref_base = nullptr;
+            S.outer_vt = nullptr; S.outer_ee = nullptr;
+            S.sub_ref = nullptr; S.sub_ref_base = nullptr; S.prev_post_pred = nullptr;
+            S.r_v = nullptr; S.nb_f = nullptr; S.nb_e = nullptr;
+            S.dat_vt = nullptr; S.dat_ee = nullptr; S.grad_vt = nullptr; S.grad_ee = nullptr;
+            S.c_v = nullptr; S.c_f = nullptr; S.c_e = nullptr;
+            S.se3_buf = nullptr; S.se3_fbuf = nullptr;
+        }
+
         S.dat_disp = d_alloc<Vec3>(v_cnt); S.fractions = d_alloc<float>(v_cnt);
         S.flags = d_alloc<int32_t>(8);
-        S.se3_buf = d_alloc<float>(16); S.se3_fbuf = d_alloc<float>(20);
 
         S.s_buf = d_alloc<Vec3>(6 * v_cnt); S.y_buf = d_alloc<Vec3>(6 * v_cnt);
         S.x_prev = d_alloc<Vec3>(v_cnt); S.g_prev = d_alloc<Vec3>(v_cnt);
@@ -2315,6 +2400,9 @@ public:
         unpack_float3_to_vec3<<<blk, 256, 0, sA>>>(S.V, vel_dev, S.vel);
         CUDA_CHECK(cudaMemsetAsync(S.outer_counts, 0, 8 * sizeof(int32_t), sA));
         CUDA_CHECK(cudaMemsetAsync(S.sub_counts, 0, 4 * sizeof(int32_t), sA));
+        if (S.prev_post_pred) {
+            CUDA_CHECK(cudaMemsetAsync(S.prev_post_pred, 0, S.V * sizeof(Vec3), sA));
+        }
         if (S.n_body_comps > 0) {
             fill_float_kernel<<<(S.V * S.n_body_comps + 255) / 256, 256, 0, sA>>>(S.V * S.n_body_comps, d_body_safe, -1.0f);
         }

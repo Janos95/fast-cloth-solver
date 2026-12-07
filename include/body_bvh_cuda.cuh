@@ -225,33 +225,6 @@ __global__ void body_zero_disp_kernel(int n_comps, float* comp_disp) {
     if (c < n_comps) comp_disp[c] = 0.0f;
 }
 
-__global__ void body_check_motion_kernel(
-    int n_bverts, int n_comps,
-    const BodyCompDesc* descs,
-    const int32_t* comp_verts,
-    const float* b_next_xyz,
-    Vec3* body_prev_built,
-    Vec3* body_next,
-    Vec3* body_curr,
-    const float* b_curr_xyz,
-    float* comp_disp,
-    int32_t* any_moved,
-    Vec3* vert_normals
-) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_bverts) {
-        Vec3 bc = {b_curr_xyz[3*i], b_curr_xyz[3*i+1], b_curr_xyz[3*i+2]};
-        Vec3 bn = {b_next_xyz[3*i], b_next_xyz[3*i+1], b_next_xyz[3*i+2]};
-        st_vec3(body_curr, i, bc);
-        st_vec3(body_next, i, bn);
-        Vec3 prev = ld_vec3(body_prev_built, i);
-        float d2 = length_sq(bn - prev);
-        if (d2 > 0.0f) {
-            atomicOr(any_moved, 1);
-        }
-    }
-}
-
 __global__ void body_comp_disp_kernel(
     int n_comps,
     const BodyCompDesc* descs,
@@ -442,14 +415,17 @@ void body_query_safe_kernel(
         float4 rlo, rhi;
         ld_bvh_node_ro(c_nodes, 0, rlo, rhi);
         float root_d2 = bvh_f4_dist_sq(rlo, rhi, p);
-        float best_d2 = cull_r * cull_r;
-        if (root_d2 > best_d2) {
+        float cull_r2 = cull_r * cull_r;
+        if (root_d2 > cull_r2) {
             st_vec3(body_pt, slot, p - Vec3(0.0f, 1e8f, 0.0f));
             st_vec3(body_disp, slot, {0, 0, 0});
             st_vec3(body_norm, slot, {0, 1, 0});
             body_safe_dist[slot] = sqrtf(root_d2);
             continue;
         }
+        // If vertex is inside the component's root AABB, search unconditionally so
+        // deeply penetrating vertices (> cull_r from surface) still find nearest triangle.
+        float best_d2 = (root_d2 == 0.0f) ? 1.0e30f : cull_r2;
 
         const int32_t* c_ord = prim_order + d.prim_offset;
         const int32_t* c_faces = faces + 3 * d.face_offset;
@@ -459,7 +435,7 @@ void body_query_safe_kernel(
         int32_t best_f = -1;
         Vec3 best_cl(0.0f), best_bary(0.0f);
 
-        int32_t stk[20];
+        int32_t stk[32];
         int sp = 0;
         stk[sp++] = 0;
         while (sp > 0) {
@@ -493,11 +469,11 @@ void body_query_safe_kernel(
                 float dl = bvh_f4_dist_sq(llo, lhi, p);
                 float dr = bvh_f4_dist_sq(rlo2, rhi2, p);
                 if (dl < dr) {
-                    if (dr < best_d2 && sp < 20) stk[sp++] = r;
-                    if (dl < best_d2 && sp < 20) stk[sp++] = l;
+                    if (dr < best_d2 && sp < 32) stk[sp++] = r;
+                    if (dl < best_d2 && sp < 32) stk[sp++] = l;
                 } else {
-                    if (dl < best_d2 && sp < 20) stk[sp++] = l;
-                    if (dr < best_d2 && sp < 20) stk[sp++] = r;
+                    if (dl < best_d2 && sp < 32) stk[sp++] = l;
+                    if (dr < best_d2 && sp < 32) stk[sp++] = r;
                 }
             }
         }

@@ -21,8 +21,9 @@ static void check_cuda(cudaError_t err, const char* what) {
 }
 
 struct Quality {
-    float bad_ratio = 0.0f;
-    float p99 = 1.0f;
+    float edge_bad = 0.0f;
+    float edge_p99 = 1.0f;
+    float inv_ratio = 0.0f;
     float min_vol_ratio = 1.0f;
     bool finite = true;
 };
@@ -32,7 +33,8 @@ static Quality eval_quality(const bench::SceneData& s, const std::vector<float>&
     for (float v : pos) {
         if (!std::isfinite(v)) { q.finite = false; return q; }
     }
-    if (!s.is_tet) {
+    // Edge stretch metrics (computed identically for cloth & tet boundary edges)
+    if (s.E > 0) {
         int bad = 0;
         std::vector<float> stretches(s.E);
         for (int e = 0; e < s.E; ++e) {
@@ -45,16 +47,14 @@ static Quality eval_quality(const bench::SceneData& s, const std::vector<float>&
             stretches[e] = st;
             if (st > 1.5f || st < 0.5f) bad++;
         }
-        q.bad_ratio = (s.E > 0) ? (float)bad / (float)s.E : 0.0f;
-        if (!stretches.empty()) {
-            size_t idx = (size_t)(0.99 * (stretches.size() - 1));
-            std::nth_element(stretches.begin(), stretches.begin() + idx, stretches.end());
-            q.p99 = stretches[idx];
-        }
-    } else {
+        q.edge_bad = (float)bad / (float)s.E;
+        size_t idx = (size_t)(0.99 * (stretches.size() - 1));
+        std::nth_element(stretches.begin(), stretches.begin() + idx, stretches.end());
+        q.edge_p99 = stretches[idx];
+    }
+    if (s.is_tet && s.T > 0) {
         int inv_cnt = 0;
         float min_j = 1e30f;
-        std::vector<float> jvals(s.T);
         for (int t = 0; t < s.T; ++t) {
             int i = s.tets[4*t], j = s.tets[4*t+1], k = s.tets[4*t+2], l = s.tets[4*t+3];
             auto g = [&](int u) -> bench::V3 { return {pos[3*u], pos[3*u+1], pos[3*u+2]}; };
@@ -65,23 +65,21 @@ static Quality eval_quality(const bench::SceneData& s, const std::vector<float>&
             bench::V3 f1 = ds0*d[1] + ds1*d[4] + ds2*d[7];
             bench::V3 f2 = ds0*d[2] + ds1*d[5] + ds2*d[8];
             float det = (float)bench::vdot(f0, bench::vcross(f1, f2));
-            jvals[t] = det;
             if (det < min_j) min_j = det;
             if (det <= 0.0f) inv_cnt++;
         }
-        q.bad_ratio = (s.T > 0) ? (float)inv_cnt / (float)s.T : 0.0f;
+        q.inv_ratio = (float)inv_cnt / (float)s.T;
         q.min_vol_ratio = min_j;
-        q.p99 = min_j;
     }
     return q;
 }
 
-static void run_scene(
+static bool run_scene(
     const std::string& name, const std::string& data_dir,
-    int iters_override, int steps_override, float tol_override, float rq_override
+    int iters_override, bool match_nedo_k, int steps_override, float tol_override, float rq_override, int n_runs
 ) {
     bench::SceneData s = bench::load_scene(name, data_dir, steps_override);
-    int K = (iters_override > 0) ? iters_override : s.default_iters;
+    int K = (iters_override > 0) ? iters_override : (match_nedo_k ? s.nedo_iters : s.default_iters);
     if (rq_override > 0.0f) s.query_radius = rq_override;
 
     void* eng = cuda_engine_create();
@@ -146,41 +144,62 @@ static void run_scene(
     cuda_engine_step_many_gpu(eng, warm, (uint64_t)d_bseq, (uint64_t)d_aseq, (uint64_t)d_pseq, K);
     cuda_engine_sync(eng);
 
-    // Timed rollout
-    cuda_engine_set_state_gpu(eng, (uint64_t)d_pos, (uint64_t)d_vel);
-    cuda_engine_reset_stats(eng);
-    cuda_engine_sync(eng);
+    // Timed rollout(s) — median over n_runs
+    std::vector<double> secs;
+    int64_t cnt[5] = {};
+    int32_t info[4] = {};
+    double us[9] = {};
+    std::vector<float> out_pos(s.V * 3), out_vel(s.V * 3);
+    Quality q{};
+    bool any_ovf = false, any_nan = false;
 
-    auto t0 = std::chrono::steady_clock::now();
-    cuda_engine_step_many_gpu(eng, s.total_substeps, (uint64_t)d_bseq, (uint64_t)d_aseq, (uint64_t)d_pseq, K);
-    cuda_engine_sync(eng);
-    auto t1 = std::chrono::steady_clock::now();
+    for (int r = 0; r < n_runs; ++r) {
+        cuda_engine_set_state_gpu(eng, (uint64_t)d_pos, (uint64_t)d_vel);
+        cuda_engine_reset_stats(eng);
+        cuda_engine_sync(eng);
 
-    double sec = std::chrono::duration<double>(t1 - t0).count();
+        auto t0 = std::chrono::steady_clock::now();
+        cuda_engine_step_many_gpu(eng, s.total_substeps, (uint64_t)d_bseq, (uint64_t)d_aseq, (uint64_t)d_pseq, K);
+        cuda_engine_sync(eng);
+        auto t1 = std::chrono::steady_clock::now();
+        secs.push_back(std::chrono::duration<double>(t1 - t0).count());
+
+        cuda_engine_get_stats(eng, cnt, info, us);
+        if (info[3] != 0) any_ovf = true;
+        if (r == n_runs - 1) {
+            cuda_engine_get_state_gpu(eng, (uint64_t)d_pos, (uint64_t)d_vel);
+            check_cuda(cudaMemcpy(out_pos.data(), d_pos, out_pos.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h pos");
+            q = eval_quality(s, out_pos);
+            if (!q.finite) any_nan = true;
+        }
+    }
+    std::sort(secs.begin(), secs.end());
+    double sec = secs[secs.size() / 2];
     double ms_sub = (sec * 1000.0) / s.total_substeps;
     double frames = (double)s.total_substeps / (double)s.save_stride;
     double fps = frames / sec;
 
-    int64_t cnt[5] = {};
-    int32_t info[4] = {};
-    double us[9] = {};
-    cuda_engine_get_stats(eng, cnt, info, us);
-
-    std::vector<float> out_pos(s.V * 3), out_vel(s.V * 3);
-    cuda_engine_get_state_gpu(eng, (uint64_t)d_pos, (uint64_t)d_vel);
-    check_cuda(cudaMemcpy(out_pos.data(), d_pos, out_pos.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h pos");
-    Quality q = eval_quality(s, out_pos);
-
-    const char* metric_lbl = s.is_tet ? "minJ" : "p99 ";
-    std::printf(
-        "%-20s | %-5s | %6d %6d | %4d | K=%2d | %7.1f FPS | %6.3f ms/sub | out=%4lld in=%4lld ovf=%d | bad=%.4f %s=%6.3f%s\n",
-        s.name.c_str(), s.is_tet ? "tet" : "cloth",
-        s.V, s.is_tet ? s.T : s.F, s.total_substeps, K,
-        fps, ms_sub,
-        (long long)cnt[1], (long long)cnt[2], info[3],
-        q.bad_ratio, metric_lbl, q.p99,
-        q.finite ? "" : " [NaN!]"
-    );
+    if (s.is_tet) {
+        std::printf(
+            "%-20s | %-5s | %6d %6d | %4d | K=%2d | %7.1f FPS | %6.3f ms/sub | out=%4lld in=%4lld ovf=%d | inv=%.4f minJ=%6.3f e_bad=%.4f e_p99=%5.3f%s\n",
+            s.name.c_str(), "tet",
+            s.V, s.T, s.total_substeps, K,
+            fps, ms_sub,
+            (long long)cnt[1], (long long)cnt[2], any_ovf ? 1 : 0,
+            q.inv_ratio, q.min_vol_ratio, q.edge_bad, q.edge_p99,
+            any_nan ? " [NaN!]" : ""
+        );
+    } else {
+        std::printf(
+            "%-20s | %-5s | %6d %6d | %4d | K=%2d | %7.1f FPS | %6.3f ms/sub | out=%4lld in=%4lld ovf=%d | bad=%.4f p99=%6.3f%s\n",
+            s.name.c_str(), "cloth",
+            s.V, s.F, s.total_substeps, K,
+            fps, ms_sub,
+            (long long)cnt[1], (long long)cnt[2], any_ovf ? 1 : 0,
+            q.edge_bad, q.edge_p99,
+            any_nan ? " [NaN!]" : ""
+        );
+    }
     std::fflush(stdout);
 
     if (d_pseq) cudaFree(d_pseq);
@@ -189,6 +208,7 @@ static void run_scene(
     cudaFree(d_vel);
     cudaFree(d_pos);
     cuda_engine_destroy(eng);
+    return (!any_ovf && !any_nan);
 }
 
 static void print_usage() {
@@ -197,6 +217,8 @@ static void print_usage() {
         "Options:\n"
         "  --data <dir>   Path to nedo-examples directory (default: data/nedo-examples or ../nedo-examples)\n"
         "  --iters <K>    Override CB-LBFGS iterations per substep\n"
+        "  --match-k      Run each scene at NeDO's exact YAML iteration count\n"
+        "  --runs <R>     Repeat each scene R times and report median timing (default: 1)\n"
         "  --steps <N>    Override number of substeps\n"
         "  --tol <T>      Adaptive early-exit tolerance (e.g. 2e-6)\n"
         "  --rq <R>       Override broadphase query_radius\n"
@@ -206,7 +228,8 @@ static void print_usage() {
 
 int main(int argc, char** argv) {
     std::string data_dir;
-    int iters_override = -1, steps_override = -1;
+    int iters_override = -1, steps_override = -1, n_runs = 1;
+    bool match_nedo_k = false;
     float tol_override = 0.0f, rq_override = -1.0f;
     std::vector<std::string> targets;
 
@@ -220,6 +243,8 @@ int main(int argc, char** argv) {
         }
         else if (a == "--data" && i + 1 < argc) data_dir = argv[++i];
         else if (a == "--iters" && i + 1 < argc) iters_override = std::atoi(argv[++i]);
+        else if (a == "--match-k") match_nedo_k = true;
+        else if (a == "--runs" && i + 1 < argc) n_runs = std::max(1, std::atoi(argv[++i]));
         else if (a == "--steps" && i + 1 < argc) steps_override = std::atoi(argv[++i]);
         else if (a == "--tol" && i + 1 < argc) tol_override = (float)std::atof(argv[++i]);
         else if (a == "--rq" && i + 1 < argc) rq_override = (float)std::atof(argv[++i]);
@@ -255,16 +280,20 @@ int main(int argc, char** argv) {
                 "Scene", "Type", "Verts", "F/T", "Sub", "K", "Render FPS", "ms/substep", "Broadphase", "Quality");
     std::printf("---------------------------------------------------------------------------------------------------------------------------------\n");
 
+    int failures = 0;
     for (const auto& name : run_list) {
         if (!bench::is_procedural(name) && data_dir.empty()) {
             std::printf("%-20s | SKIPPED (run ./scripts/fetch_examples.sh or pass --data <nedo-examples>)\n", name.c_str());
             continue;
         }
         try {
-            run_scene(name, data_dir, iters_override, steps_override, tol_override, rq_override);
+            if (!run_scene(name, data_dir, iters_override, match_nedo_k, steps_override, tol_override, rq_override, n_runs)) {
+                failures++;
+            }
         } catch (const std::exception& ex) {
             std::printf("%-20s | ERROR: %s\n", name.c_str(), ex.what());
+            failures++;
         }
     }
-    return 0;
+    return (failures == 0) ? 0 : 1;
 }

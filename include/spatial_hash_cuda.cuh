@@ -238,14 +238,16 @@ void hash_query_vt_warp_kernel(
 
                     int face_id = -1;
                     if (hit) {
+                        face_id = __ldg(f_order + row);
+                        hit = !csr_contains_dev(filt_off, filt_tgt, v, face_id);
+                    }
+                    if (!__any_sync(0xFFFFFFFF, hit)) continue;
+
+                    if (hit) {
                         Vec3 a = ld_vec3(f_p0, row);
                         Vec3 b = ld_vec3(f_p1, row);
                         Vec3 c = ld_vec3(f_p2, row);
                         hit = (triangle_dist_sq(pv, a, b, c) < r2);
-                        if (hit) {
-                            face_id = __ldg(f_order + row);
-                            hit = !csr_contains_dev(filt_off, filt_tgt, v, face_id);
-                        }
                     }
                     unsigned hm = __ballot_sync(0xFFFFFFFF, hit);
                     if (hm != 0u) {
@@ -335,13 +337,15 @@ void hash_query_ee_warp_kernel(
 
                     int other_e = -1;
                     if (hit) {
+                        other_e = __ldg(e_order + orow);
+                        int e_lo = (src < other_e) ? src : other_e;
+                        int e_hi = (src < other_e) ? other_e : src;
+                        hit = !csr_contains_dev(filt_off, filt_tgt, e_lo, e_hi);
+                    }
+                    if (!__any_sync(0xFFFFFFFF, hit)) continue;
+
+                    if (hit) {
                         hit = (segment_dist_sq(pa0, pa1, pb0, pb1, edge_eps) < r2);
-                        if (hit) {
-                            other_e = __ldg(e_order + orow);
-                            int e_lo = (src < other_e) ? src : other_e;
-                            int e_hi = (src < other_e) ? other_e : src;
-                            hit = !csr_contains_dev(filt_off, filt_tgt, e_lo, e_hi);
-                        }
                     }
                     unsigned hm = __ballot_sync(0xFFFFFFFF, hit);
                     if (hm != 0u) {
