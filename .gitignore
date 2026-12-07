@@ -4,3 +4,5 @@
 bench
 build/
 data/
+web/vendor/
+web/node_modules/

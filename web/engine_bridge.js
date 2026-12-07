@@ -1,0 +1,412 @@
+// =========================================================================
+// DualEngineSolver: swaps cleanly between our pure-WGSL CB-LBFGS (M = 6)
+// backend and NeDO's published WebGPU GNN backend on the exact same mesh,
+// physics energy, self-contact, BVH broadphase, DAT, and PBR renderer.
+// =========================================================================
+
+import { DEFAULT_SIM_PARAMS, NedoSolver } from "./vendor/nedo_solver.js";
+import { t as getNedoPipelines } from "./vendor/nedo_runtime.js";
+
+const cblbfgsPipelineCache = new WeakMap();
+let cachedWgslSource = null;
+
+async function loadCblbfgsWgsl() {
+    if (cachedWgslSource) return cachedWgslSource;
+    const url = new URL("./shaders/cblbfgs.wgsl", import.meta.url);
+    if (typeof process !== "undefined" && process.versions?.node) {
+        const fs = await import("node:fs");
+        cachedWgslSource = fs.readFileSync(url, "utf8");
+    } else {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`Failed to fetch cblbfgs.wgsl: HTTP ${resp.status}`);
+        cachedWgslSource = await resp.text();
+    }
+    return cachedWgslSource;
+}
+
+async function getCblbfgsPipelines(device) {
+    let cached = cblbfgsPipelineCache.get(device);
+    if (!cached) {
+        cached = (async () => {
+            const code = await loadCblbfgsWgsl();
+            const mod = device.createShaderModule({ label: "cblbfgs_wgsl", code });
+            const info = await mod.getCompilationInfo();
+            for (const msg of info.messages) {
+                if (msg.type === "error") {
+                    throw new Error(`cblbfgs.wgsl compile error (L${msg.lineNum}:${msg.linePos}): ${msg.message}`);
+                }
+            }
+            const mk = (ep) =>
+                device.createComputePipelineAsync({
+                    label: ep,
+                    layout: "auto",
+                    compute: { module: mod, entryPoint: ep },
+                });
+            const [
+                pResetStep,
+                pTetHdiag,
+                pGatherHdiag,
+                pContactHdiagVT,
+                pContactHdiagEE,
+                pReduce,
+                pFinishSolve,
+                pApplyDatInit,
+            ] = await Promise.all([
+                mk("cblbfgs_reset_step"),
+                mk("cblbfgs_tet_hdiag"),
+                mk("cblbfgs_gather_hdiag"),
+                mk("cblbfgs_contact_hdiag_vt"),
+                mk("cblbfgs_contact_hdiag_ee"),
+                mk("cblbfgs_reduce"),
+                mk("cblbfgs_finish_solve"),
+                mk("cblbfgs_apply_dat_init"),
+            ]);
+            return {
+                pResetStep,
+                pTetHdiag,
+                pGatherHdiag,
+                pContactHdiagVT,
+                pContactHdiagEE,
+                pReduce,
+                pFinishSolve,
+                pApplyDatInit,
+            };
+        })();
+        cblbfgsPipelineCache.set(device, cached);
+    }
+    return cached;
+}
+
+function makeBuf(device, size, usage, label, initData) {
+    const aligned = Math.max(16, (size + 3) & ~3);
+    const buf = device.createBuffer({ label, size: aligned, usage });
+    if (initData) device.queue.writeBuffer(buf, 0, initData);
+    return buf;
+}
+
+export class DualEngineSolver extends NedoSolver {
+    static async create(device, mesh, weights, params = {}) {
+        const scene = mesh.scene;
+        const useF16 = device.features.has("shader-f16");
+        const [nedoPipes, cbPipes] = await Promise.all([
+            getNedoPipelines(device, scene, useF16),
+            getCblbfgsPipelines(device),
+        ]);
+        const solver = new DualEngineSolver(device, mesh, weights, scene, nedoPipes, cbPipes, params);
+        globalThis.__activeDualSolver = solver;
+        if (typeof globalThis.dispatchEvent === "function" && typeof CustomEvent !== "undefined") {
+            globalThis.dispatchEvent(new CustomEvent("dual-solver-ready", { detail: { solver } }));
+        }
+        return solver;
+    }
+
+    constructor(device, mesh, weights, scene, nedoPipes, cbPipes, params = {}) {
+        super(device, mesh, weights, scene, nedoPipes, params);
+        this.cbPipes = cbPipes;
+        this.engine = globalThis.__FAST_CLOTH_DEFAULT_ENGINE || "cblbfgs";
+
+        const V = mesh.vertexCount;
+        const T = mesh.tetCount;
+        const RW = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+        const RO = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+        const track = (b) => (this.allBuffers.push(b), b);
+
+        // Compute median surface edge length for maxVertDisp trust cap
+        const edges = mesh.surfaceEdgesGlobal;
+        const rest = mesh.restPositions;
+        const elens = new Float32Array(edges.length / 2);
+        for (let e = 0; e < elens.length; e++) {
+            const a = edges[e * 2] * 3;
+            const b = edges[e * 2 + 1] * 3;
+            const dx = rest[b] - rest[a];
+            const dy = rest[b + 1] - rest[a + 1];
+            const dz = rest[b + 2] - rest[a + 2];
+            elens[e] = Math.hypot(dx, dy, dz);
+        }
+        elens.sort();
+        const medEdge = elens.length > 0 ? elens[elens.length >> 1] : 0.01;
+        const maxVertDisp = Math.max(2.0 * medEdge, 0.02);
+
+        const lbfgsParamsAB = new ArrayBuffer(32);
+        new Uint32Array(lbfgsParamsAB)[0] = this.wgVerts64;
+        const lf = new Float32Array(lbfgsParamsAB);
+        lf[1] = 0.85; // alpha0
+        lf[2] = 2.0;  // clearThresh
+        lf[3] = 8.0;  // gammaMax
+        lf[4] = maxVertDisp;
+
+        this.cbParamsBuf = track(
+            makeBuf(device, 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, "cbParams", lbfgsParamsAB)
+        );
+        this.cbStateBuf = track(makeBuf(device, 128 * 4, RW, "cbState"));
+        this.cbVecsBuf = track(makeBuf(device, 14 * V * 12, RW, "cbVecs"));
+        this.cbPartialsBuf = track(makeBuf(device, this.wgVerts64 * 64 * 4, RW, "cbPartials"));
+        this.cbHdiagBuf = track(makeBuf(device, V * 24, RW, "cbHdiag"));
+        this.cbCornerVolBuf = track(makeBuf(device, Math.max(1, T) * 48, RW, "cbCornerVolVec"));
+        this.cbRestMassHData = new Float32Array(V * 5);
+        this.cbRestMassHBuf = track(makeBuf(device, V * 20, RO, "cbRestMassH"));
+        this._cbLastMu = -1;
+
+        const mkBG = (pipe, entries) =>
+            device.createBindGroup({
+                layout: pipe.getBindGroupLayout(0),
+                entries: entries.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
+            });
+
+        this.bgCbReset = mkBG(cbPipes.pResetStep, [[0, this.cbStateBuf]]);
+        this.bgCbTetHdiag = mkBG(cbPipes.pTetHdiag, [
+            [0, this.uniformBuf],
+            [1, this.candidateBuf],
+            [2, this.elementIndicesBuf],
+            [3, this.inverseRestBuf],
+            [4, this.elementWeightsBuf],
+            [5, this.cbCornerVolBuf],
+        ]);
+        this.bgCbGatherHdiag = mkBG(cbPipes.pGatherHdiag, [
+            [0, this.uniformBuf],
+            [1, this.candidateBuf],
+            [2, this.posBuf],
+            [3, this.bodyContactBuf],
+            [4, this.cbRestMassHBuf],
+            [5, this.elementRowPtrBuf],
+            [6, this.elementCornersBuf],
+            [7, this.cbCornerVolBuf],
+            [8, this.cbHdiagBuf],
+        ]);
+        this.bgCbContactVT = mkBG(cbPipes.pContactHdiagVT, [
+            [0, this.uniformBuf],
+            [1, this.scalarsBuf],
+            [2, this.candidateBuf],
+            [3, this.posBuf],
+            [4, this.facesGlobalBuf],
+            [5, this.vtVBuf],
+            [6, this.vtFBuf],
+            [7, this.cbHdiagBuf],
+        ]);
+        this.bgCbContactEE = mkBG(cbPipes.pContactHdiagEE, [
+            [0, this.uniformBuf],
+            [1, this.scalarsBuf],
+            [2, this.candidateBuf],
+            [3, this.posBuf],
+            [4, this.edgesGlobalBuf],
+            [5, this.ee0Buf],
+            [6, this.ee1Buf],
+            [7, this.cbHdiagBuf],
+        ]);
+        this.bgCbReduce = mkBG(cbPipes.pReduce, [
+            [0, this.uniformBuf],
+            [1, this.candidateBuf],
+            [2, this.gradBuf],
+            [3, this.cbHdiagBuf],
+            [4, this.cbVecsBuf],
+            [5, this.cbStateBuf],
+            [6, this.cbPartialsBuf],
+        ]);
+        this.bgCbFinishSolve = mkBG(cbPipes.pFinishSolve, [
+            [0, this.cbParamsBuf],
+            [1, this.cbPartialsBuf],
+            [2, this.cbStateBuf],
+        ]);
+        this.bgCbApply = mkBG(cbPipes.pApplyDatInit, [
+            [0, this.uniformBuf],
+            [1, this.cbParamsBuf],
+            [2, this.scalarsBuf],
+            [3, this.candidateBuf],
+            [4, this.gradBuf],
+            [5, this.cbHdiagBuf],
+            [6, this.cbVecsBuf],
+            [7, this.cbStateBuf],
+            [8, this.displacementBuf],
+            [9, this.fractionsBuf],
+        ]);
+
+        this._uploadStaticH();
+    }
+
+    _uploadStaticH() {
+        if (!this.cbRestMassHBuf || !this.mesh.tetDmInv) return;
+        const mu = this.params.youngModulus / (2.0 * (1.0 + this.params.poissonRatio));
+        if (mu === this._cbLastMu) return;
+        this._cbLastMu = mu;
+
+        const V = this.mesh.vertexCount;
+        const T = this.mesh.tetCount;
+        const rest = this.mesh.restPositions;
+        const mass = this.mesh.vertexMass;
+        const tets = this.mesh.tets;
+        const dmInv = this.mesh.tetDmInv;
+        const vol = this.mesh.tetVolume;
+
+        const sh = new Float32Array(V);
+        for (let t = 0; t < T; t++) {
+            const to = t * 4;
+            const i = tets[to], j = tets[to + 1], k = tets[to + 2], l = tets[to + 3];
+            const mo = t * 9;
+            // Column-major mat3x3 in WGSL: rows of dmInv are wj, wk, wl
+            const wj0 = dmInv[mo + 0], wj1 = dmInv[mo + 3], wj2 = dmInv[mo + 6];
+            const wk0 = dmInv[mo + 1], wk1 = dmInv[mo + 4], wk2 = dmInv[mo + 7];
+            const wl0 = dmInv[mo + 2], wl1 = dmInv[mo + 5], wl2 = dmInv[mo + 8];
+            const wi0 = -(wj0 + wk0 + wl0);
+            const wi1 = -(wj1 + wk1 + wl1);
+            const wi2 = -(wj2 + wk2 + wl2);
+            const vm = vol[t] * mu;
+            sh[i] += vm * (wi0 * wi0 + wi1 * wi1 + wi2 * wi2);
+            sh[j] += vm * (wj0 * wj0 + wj1 * wj1 + wj2 * wj2);
+            sh[k] += vm * (wk0 * wk0 + wk1 * wk1 + wk2 * wk2);
+            sh[l] += vm * (wl0 * wl0 + wl1 * wl1 + wl2 * wl2);
+        }
+
+        const out = this.cbRestMassHData;
+        for (let v = 0; v < V; v++) {
+            const o5 = v * 5;
+            const o3 = v * 3;
+            out[o5 + 0] = rest[o3 + 0];
+            out[o5 + 1] = rest[o3 + 1];
+            out[o5 + 2] = rest[o3 + 2];
+            out[o5 + 3] = mass[v];
+            out[o5 + 4] = sh[v];
+        }
+        this.device.queue.writeBuffer(this.cbRestMassHBuf, 0, out);
+    }
+
+    uploadUniforms() {
+        super.uploadUniforms();
+        this._uploadStaticH();
+    }
+
+    setEngine(mode) {
+        if (mode !== "cblbfgs" && mode !== "nedo") {
+            throw new Error(`Unknown engine mode: ${mode}`);
+        }
+        this.engine = mode;
+        globalThis.__FAST_CLOTH_DEFAULT_ENGINE = mode;
+    }
+
+    encodePrepareStep(pass) {
+        if (this.engine === "cblbfgs" && this.cbPipes) {
+            pass.setPipeline(this.cbPipes.pResetStep);
+            pass.setBindGroup(0, this.bgCbReset);
+            pass.dispatchWorkgroups(1);
+        }
+        super.encodePrepareStep(pass);
+    }
+
+    encodeOneCblbfgsIteration(pass) {
+        const cb = this.cbPipes;
+        const np = this.pipelines;
+        const ind = this.indirectBuf;
+
+        // 1. Assemble exact 3x3 block-diagonal SPD Hessian (tet volumetric + vertex + sparse self-contact)
+        pass.setPipeline(cb.pTetHdiag);
+        pass.setBindGroup(0, this.bgCbTetHdiag);
+        pass.dispatchWorkgroups(this.wgTets64);
+
+        pass.setPipeline(cb.pGatherHdiag);
+        pass.setBindGroup(0, this.bgCbGatherHdiag);
+        pass.dispatchWorkgroups(this.wgVerts64);
+
+        pass.setPipeline(cb.pContactHdiagVT);
+        pass.setBindGroup(0, this.bgCbContactVT);
+        pass.dispatchWorkgroupsIndirect(ind, 0);
+
+        pass.setPipeline(cb.pContactHdiagEE);
+        pass.setBindGroup(0, this.bgCbContactEE);
+        pass.dispatchWorkgroupsIndirect(ind, 16);
+
+        // 2. Compact L-BFGS (M = 6): reduce -> 6x6 solve -> apply + DAT init
+        pass.setPipeline(cb.pReduce);
+        pass.setBindGroup(0, this.bgCbReduce);
+        pass.dispatchWorkgroups(this.wgVerts64);
+
+        pass.setPipeline(cb.pFinishSolve);
+        pass.setBindGroup(0, this.bgCbFinishSolve);
+        pass.dispatchWorkgroups(1);
+
+        pass.setPipeline(cb.pApplyDatInit);
+        pass.setBindGroup(0, this.bgCbApply);
+        pass.dispatchWorkgroups(this.wgVerts64);
+
+        // 3. Exact shared NeDO DAT truncation & commit
+        pass.setPipeline(np.pDatTruncVT);
+        pass.setBindGroup(0, this.bgDatPlanarVTFromCand);
+        pass.dispatchWorkgroupsIndirect(ind, 0);
+
+        pass.setPipeline(np.pDatTruncEE);
+        pass.setBindGroup(0, this.bgDatPlanarEEFromCand);
+        pass.dispatchWorkgroupsIndirect(ind, 16);
+
+        pass.setPipeline(np.pCommitIteration);
+        pass.setBindGroup(0, this.bgDatIter);
+        pass.dispatchWorkgroups(this.wgVerts64);
+    }
+
+    encodeOneNeDOIteration(pass) {
+        if (this.engine === "cblbfgs" && this.cbPipes) {
+            this.encodeOneCblbfgsIteration(pass);
+        } else {
+            super.encodeOneNeDOIteration(pass);
+        }
+    }
+
+    // Apples-to-apples pure GPU compute benchmark for either engine ("cblbfgs" | "nedo")
+    async benchmarkEngine(mode, nSteps = 300, warmup = 10, iters = this.params.iterations, batchSize = 10) {
+        const prevEngine = this.engine;
+        const prevIters = this.params.iterations;
+        this.engine = mode;
+        this.params.iterations = iters;
+        this.uploadUniforms();
+
+        // Warmup
+        this.reset();
+        for (let s = 0; s < warmup; ) {
+            const b = Math.min(batchSize, warmup - s);
+            this.advanceSteps(b * iters, b, false);
+            s += b;
+        }
+        await this.device.queue.onSubmittedWorkDone();
+
+        // Timed run
+        this.reset();
+        await this.device.queue.onSubmittedWorkDone();
+        const t0 = performance.now();
+        for (let s = 0; s < nSteps; ) {
+            const b = Math.min(batchSize, nSteps - s);
+            const lastBatch = s + b >= nSteps;
+            this.advanceSteps(b * iters, b, lastBatch);
+            s += b;
+        }
+        await this.device.queue.onSubmittedWorkDone();
+        const elapsedMs = performance.now() - t0;
+
+        // Wait briefly for scalarsReadBuf mapAsync if still pending
+        while (this.readbackPending) {
+            await new Promise((r) => setTimeout(r, 1));
+        }
+
+        const diag = { ...this.latestDiag };
+        const msPerSub = elapsedMs / nSteps;
+        const renderFps = (nSteps / 10.0) / (elapsedMs / 1000.0); // 10 substeps per 30Hz render frame
+
+        this.engine = prevEngine;
+        this.params.iterations = prevIters;
+        this.uploadUniforms();
+
+        return {
+            engine: mode,
+            iters,
+            steps: nSteps,
+            elapsedMs,
+            msPerSub,
+            renderFps,
+            gradRms: diag.gradRms,
+            invertedTets: diag.invertedTets,
+            lowestY: diag.lowestY,
+            vtPairs: diag.vtPairs,
+            eePairs: diag.eePairs,
+            vtOverflow: diag.vtOverflow,
+            eeOverflow: diag.eeOverflow,
+        };
+    }
+}
+
+export { DEFAULT_SIM_PARAMS, DualEngineSolver as NedoSolver };
