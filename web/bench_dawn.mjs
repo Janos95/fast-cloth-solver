@@ -115,18 +115,18 @@ async function main() {
 
     console.log(`\nMesh: ball_2k.nedo (${mesh.vertexCount} verts, ${mesh.tetCount} tets) | ${nSteps} substeps (2.0 s, dt=1/300)`);
     console.log("----------------------------------------------------------------------------------------------------");
-    console.log("Engine            |  K |  Render FPS |  ms/substep |  Grad RMS  | InvTets |  VT / EE   | Speedup");
+    console.log("Engine            |  K | RT factor |  ms/substep |  Grad RMS  | InvTets |  VT / EE   | Speedup");
     console.log("----------------------------------------------------------------------------------------------------");
 
     for (const K of itersList) {
         const resNedo = await solver.benchmarkEngine("nedo", nSteps, warmup, K, 10);
         const resOurs = await solver.benchmarkEngine("cblbfgs", nSteps, warmup, K, 10);
-        const spd = resOurs.renderFps / resNedo.renderFps;
+        const spd = resOurs.realTimeFactor / resNedo.realTimeFactor;
         console.log(
-            `${"NeDO (GNN)".padEnd(17)} | ${String(K).padStart(2)} | ${resNedo.renderFps.toFixed(1).padStart(11)} | ${resNedo.msPerSub.toFixed(3).padStart(11)} | ${resNedo.gradRms.toExponential(2).padStart(10)} | ${String(resNedo.invertedTets).padStart(7)} | ${String(resNedo.vtPairs).padStart(4)}/${String(resNedo.eePairs).padEnd(5)} | 1.00x`
+            `${"NeDO (GNN)".padEnd(17)} | ${String(K).padStart(2)} | ${(resNedo.realTimeFactor.toFixed(2) + "x").padStart(9)} | ${resNedo.msPerSub.toFixed(3).padStart(11)} | ${resNedo.gradRms.toExponential(2).padStart(10)} | ${String(resNedo.invertedTets).padStart(7)} | ${String(resNedo.vtPairs).padStart(4)}/${String(resNedo.eePairs).padEnd(5)} | 1.00x`
         );
         console.log(
-            `${"L-BFGS (Ours)".padEnd(17)} | ${String(K).padStart(2)} | ${resOurs.renderFps.toFixed(1).padStart(11)} | ${resOurs.msPerSub.toFixed(3).padStart(11)} | ${resOurs.gradRms.toExponential(2).padStart(10)} | ${String(resOurs.invertedTets).padStart(7)} | ${String(resOurs.vtPairs).padStart(4)}/${String(resOurs.eePairs).padEnd(5)} | ${spd.toFixed(2)}x`
+            `${"L-BFGS (Ours)".padEnd(17)} | ${String(K).padStart(2)} | ${(resOurs.realTimeFactor.toFixed(2) + "x").padStart(9)} | ${resOurs.msPerSub.toFixed(3).padStart(11)} | ${resOurs.gradRms.toExponential(2).padStart(10)} | ${String(resOurs.invertedTets).padStart(7)} | ${String(resOurs.vtPairs).padStart(4)}/${String(resOurs.eePairs).padEnd(5)} | ${spd.toFixed(2)}x`
         );
     }
     console.log("----------------------------------------------------------------------------------------------------");

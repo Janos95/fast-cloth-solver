@@ -2134,7 +2134,8 @@ export class DualEngineSolver extends NedoSolver {
 
         const diag = { ...this.latestDiag };
         const msPerSub = elapsedMs / nSteps;
-        const renderFps = (nSteps / 10.0) / (elapsedMs / 1000.0);
+        // Simulated time per second of wall-clock time (>1 = faster than real time)
+        const realTimeFactor = (nSteps * this.params.timestep) / (elapsedMs / 1000.0);
 
         this.setEngine(prevEngine);
         this.params.iterations = prevIters;
@@ -2146,7 +2147,7 @@ export class DualEngineSolver extends NedoSolver {
             steps: nSteps,
             elapsedMs,
             msPerSub,
-            renderFps,
+            realTimeFactor,
             gradRms: diag.gradRms,
             invertedTets: diag.invertedTets,
             lowestY: diag.lowestY,

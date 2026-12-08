@@ -6,7 +6,7 @@
 // Runs 1 quality pass (per-frame grad RMS & overflow monitoring, end-of-phase
 // CPU triangle-triangle self-intersection count, NaN/Inf check, min Y vs table,
 // and mid-carry dispatch count) followed by 3 clean timing runs (reporting
-// median us/substep and render FPS per phase).
+// median us/substep and real-time factor per phase).
 // =========================================================================
 
 import fs from "node:fs";
@@ -18,6 +18,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const size = process.argv[2] || "3k";
 const K = +(process.argv[3] || 5);
 const SUB = 10;
+let substepDt = 1 / 300; // set from solver.params.timestep in runFold
 const TIMING_RUNS = 3;
 const TABLE_TOP_Y = 0.2;
 
@@ -267,6 +268,7 @@ const lerp = (a, b, s) => a.map((v, i) => v + (b[i] - v) * s);
 
 async function runFold(device, solver, { collectQuality }) {
     const dt = solver.params.timestep;
+    substepDt = dt;
     const frameDt = SUB * dt;
 
     // Optional dispatch counter hook (only active during a single mid-carry substep in the quality pass)
@@ -439,16 +441,16 @@ if (timeCtx.errors.length > 0) {
 console.log(`Shirt ${size} (${mesh.vertexCount} verts, ${mesh.surfaceFaceCount} tris), K=${K}, 10 substeps/frame, median of ${TIMING_RUNS} timing runs`);
 console.log(`Grabbed vertex ${qualRun.gv}, fold span ${qualRun.span.toFixed(2)} m, table top Y=${TABLE_TOP_Y.toFixed(3)} m`);
 console.log(`Dispatches/substep (mid-carry): ${qualRun.midCarryDispatches}, WebGPU validation: PASS (0 errors)`);
-console.log("phase                    us/sub    FPS   selfInt  maxGradRMS   ovf(vt/ee)  NaN   minY(vsTbl)   vt/ee");
+console.log("phase                    us/sub    RTF   selfInt  maxGradRMS   ovf(vt/ee)  NaN   minY(vsTbl)   vt/ee");
 for (let i = 0; i < qualRun.phases.length; i++) {
     const q = qualRun.phases[i].quality;
     const ts = timingRuns.map((r) => r.phases[i].us).sort((a, b) => a - b);
     const medUs = ts[Math.floor(ts.length / 2)];
-    const fps = 1e6 / medUs / SUB;
+    const rtf = (substepDt * 1e6) / medUs; // real-time factor
     const minYDelta = q.minY - TABLE_TOP_Y;
     const ovfStr = `${q.vtOvf ? 1 : 0}/${q.eeOvf ? 1 : 0}`;
     console.log(
-        `${qualRun.phases[i].name.padEnd(24)} ${medUs.toFixed(0).padStart(6)} ${fps.toFixed(0).padStart(6)} ` +
+        `${qualRun.phases[i].name.padEnd(24)} ${medUs.toFixed(0).padStart(6)} ${(rtf.toFixed(1) + "x").padStart(6)} ` +
         `${String(q.selfInt).padStart(9)}  ${q.maxGradRms.toExponential(2).padStart(10)}   ${ovfStr.padStart(10)}  ` +
         `${String(q.nanInf).padStart(3)}  ${q.minY.toFixed(4)}(${minYDelta >= 0 ? "+" : ""}${minYDelta.toFixed(4)}) ` +
         `${String(q.vt).padStart(5)}/${String(q.ee).padEnd(5)}`
