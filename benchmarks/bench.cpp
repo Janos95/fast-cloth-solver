@@ -176,25 +176,25 @@ static bool run_scene(
     std::sort(secs.begin(), secs.end());
     double sec = secs[secs.size() / 2];
     double ms_sub = (sec * 1000.0) / s.total_substeps;
-    double frames = (double)s.total_substeps / (double)s.save_stride;
-    double fps = frames / sec;
+    // Real-time factor: simulated time per second of wall-clock time (>1 = faster than real time)
+    double rtf = ((double)s.total_substeps * (double)s.dt) / sec;
 
     if (s.is_tet) {
         std::printf(
-            "%-20s | %-5s | %6d %6d | %4d | K=%2d | %7.1f FPS | %6.3f ms/sub | out=%4lld in=%4lld ovf=%d | inv=%.4f minJ=%6.3f e_bad=%.4f e_p99=%5.3f%s\n",
+            "%-20s | %-5s | %6d %6d | %4d | K=%2d | %7.2fx RTF | %6.3f ms/sub | out=%4lld in=%4lld ovf=%d | inv=%.4f minJ=%6.3f e_bad=%.4f e_p99=%5.3f%s\n",
             s.name.c_str(), "tet",
             s.V, s.T, s.total_substeps, K,
-            fps, ms_sub,
+            rtf, ms_sub,
             (long long)cnt[1], (long long)cnt[2], any_ovf ? 1 : 0,
             q.inv_ratio, q.min_vol_ratio, q.edge_bad, q.edge_p99,
             any_nan ? " [NaN!]" : ""
         );
     } else {
         std::printf(
-            "%-20s | %-5s | %6d %6d | %4d | K=%2d | %7.1f FPS | %6.3f ms/sub | out=%4lld in=%4lld ovf=%d | bad=%.4f p99=%6.3f%s\n",
+            "%-20s | %-5s | %6d %6d | %4d | K=%2d | %7.2fx RTF | %6.3f ms/sub | out=%4lld in=%4lld ovf=%d | bad=%.4f p99=%6.3f%s\n",
             s.name.c_str(), "cloth",
             s.V, s.F, s.total_substeps, K,
-            fps, ms_sub,
+            rtf, ms_sub,
             (long long)cnt[1], (long long)cnt[2], any_ovf ? 1 : 0,
             q.edge_bad, q.edge_p99,
             any_nan ? " [NaN!]" : ""
@@ -277,7 +277,7 @@ int main(int argc, char** argv) {
                     prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0));
     }
     std::printf("%-20s | %-5s | %6s %6s | %4s | %4s | %11s | %13s | %-25s | %s\n",
-                "Scene", "Type", "Verts", "F/T", "Sub", "K", "Render FPS", "ms/substep", "Broadphase", "Quality");
+                "Scene", "Type", "Verts", "F/T", "Sub", "K", "RT factor", "ms/substep", "Broadphase", "Quality");
     std::printf("---------------------------------------------------------------------------------------------------------------------------------\n");
 
     int failures = 0;
