@@ -134,50 +134,6 @@
         .hud-time {
             display: none;
         }
-        /* GPU load pill, top middle of the viewport: yellow while the solver leaves the GPU mostly idle
-           (real-time playback, where macOS may lower GPU clocks), green when it keeps the GPU busy. */
-        .gpu-load-pill {
-            position: absolute;
-            top: 3.1rem; /* just below the HUD row, so it never collides with the HUD buttons */
-            left: 50%;
-            transform: translateX(-50%);
-            z-index: 2;
-            display: inline-flex;
-            align-items: center;
-            gap: 0.4rem;
-            padding: 0.35rem 0.7rem;
-            border-radius: 999px;
-            font-size: 0.75rem;
-            font-weight: 600;
-            line-height: 1.2;
-            white-space: nowrap;
-            cursor: help;
-            -webkit-backdrop-filter: blur(14px) saturate(160%);
-            backdrop-filter: blur(14px) saturate(160%);
-            box-shadow: 0 1px 4px #0000000f;
-        }
-        .gpu-load-pill[hidden] { display: none; }
-        .gpu-load-pill::before {
-            content: "";
-            width: 0.45rem;
-            height: 0.45rem;
-            border-radius: 999px;
-            background: currentColor;
-        }
-        .gpu-load-pill[data-state="partial"] {
-            color: light-dark(#92400e, #fcd34d);
-            background: light-dark(#fef3c7e6, #451a03d9);
-            border: 1px solid light-dark(#f59e0b80, #f59e0b66);
-        }
-        .gpu-load-pill[data-state="full"] {
-            color: light-dark(#065f46, #6ee7b7);
-            background: light-dark(#d1fae5e6, #022c22d9);
-            border: 1px solid light-dark(#10b98180, #10b98166);
-        }
-        /* Narrow viewports: the top HUD row wraps, so sit at the bottom instead. */
-        @media (width < 40rem) {
-            .gpu-load-pill { top: auto; bottom: 0.75rem; }
-        }
         .hud-rtf {
             font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
             font-variant-numeric: tabular-nums;
@@ -406,38 +362,6 @@
     }
     syncEngineUI(initialEngine);
 
-    // GPU load pill (one per viewport). gpuBusyFraction = share of wall-clock time the GPU spends on
-    // the solver; null when GPU timestamps are unavailable (or for NeDO), which hides the pill.
-    const GPU_FULL_LOAD = 0.85;
-    function updateGpuLoadPill(panel, busy) {
-        for (const p of document.querySelectorAll(".gpu-load-pill")) {
-            if (p.closest('[role="tabpanel"]') !== panel) p.hidden = true;
-        }
-        const stage = panel.querySelector(".sim-stage");
-        if (!stage) return;
-        let pill = stage.querySelector(".gpu-load-pill");
-        if (!(busy >= 0)) {
-            if (pill) pill.hidden = true;
-            return;
-        }
-        if (!pill) {
-            pill = document.createElement("div");
-            pill.className = "gpu-load-pill";
-            pill.setAttribute("role", "status");
-            stage.append(pill);
-        }
-        const pct = Math.round(busy * 100);
-        const full = busy >= GPU_FULL_LOAD;
-        pill.hidden = false;
-        pill.dataset.state = full ? "full" : "partial";
-        pill.textContent = full ? "GPU fully loaded" : "GPU not fully loaded · clocks may be reduced";
-        pill.title = full
-            ? `The solver keeps the GPU busy ~${pct}% of the time, so it should be running at full clocks.`
-            : `The solver keeps the GPU busy only ~${pct}% of the time (it runs in real time and then waits). ` +
-              "macOS may lower GPU clocks while it idles, so the measured step time is likely slower than " +
-              "the solver's full-speed time. The benchmark runs at full load.";
-    }
-
     // Live solver speed as a real-time factor: simulated time per wall-clock second = substep dt /
     // GPU time per substep. Prefer the solver's measured GPU time per substep (timestamp queries);
     // fall back to the runtime's latency-based ms/step, marked "~".
@@ -452,7 +376,6 @@
             ms = m ? parseFloat(m[1]) : NaN;
             approx = "~";
         }
-        updateGpuLoadPill(panel, ms > 0 ? activeSolver?.gpuBusyFraction : null);
         if (!(ms > 0)) return;
         const dtMs = 1000 * (activeSolver?.params?.timestep || 1 / 300);
         const rtf = dtMs / ms;

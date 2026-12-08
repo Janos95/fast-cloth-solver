@@ -1879,15 +1879,11 @@ export class DualEngineSolver extends NedoSolver {
     // time with small batches, so wall-clock latency says little about solver speed; instead each
     // L-BFGS batch pass (outside benchmarks) carries begin/end timestamps when the device has
     // "timestamp-query". Stays null otherwise, and for the NeDO engine (vendor-encoded pass).
-    // this.gpuBusyFraction = GPU ms per substep x substeps completed per wall-clock second: the share
-    // of real time the GPU spends on the solver. Well below 1 (e.g. real-time playback) means the GPU
-    // idles between batches, and macOS may then run it at reduced clocks.
     _acquireGpuTimerSlot() {
         if (this._benchmarking) return null;
         if (this._gpuTimer === undefined) {
             this._gpuTimer = null;
             this.gpuMsPerStep = null;
-            this.gpuBusyFraction = null;
             if (this.device.features.has("timestamp-query")) {
                 const slots = [];
                 for (let i = 0; i < 4; i++) {
@@ -1899,7 +1895,7 @@ export class DualEngineSolver extends NedoSolver {
                     this.allBuffers.push(slot.resolveBuf, slot.readBuf);
                     slots.push(slot);
                 }
-                this._gpuTimer = { all: slots, free: [...slots], accNs: 0, accIters: 0, wallSteps: 0, wallStart: performance.now(), generation: 0 };
+                this._gpuTimer = { all: slots, free: [...slots], accNs: 0, accIters: 0, generation: 0 };
             }
         }
         return this._gpuTimer?.free.pop() ?? null;
@@ -1919,8 +1915,6 @@ export class DualEngineSolver extends NedoSolver {
             if (timer.accIters >= 100) {
                 const itersPerStep = Math.max(1, Math.round(this.params.iterations));
                 this.gpuMsPerStep = (timer.accNs / timer.accIters) * itersPerStep * 1e-6;
-                const stepsPerSec = timer.wallSteps / Math.max(1e-3, (performance.now() - timer.wallStart) * 1e-3);
-                this.gpuBusyFraction = Math.min(1, this.gpuMsPerStep * stepsPerSec * 1e-3);
                 this._clearGpuTimerWindow();
             }
         }).catch(() => {});
@@ -1930,8 +1924,6 @@ export class DualEngineSolver extends NedoSolver {
         const timer = this._gpuTimer;
         timer.accNs = 0;
         timer.accIters = 0;
-        timer.wallSteps = 0;
-        timer.wallStart = performance.now();
     }
 
     _resetGpuTime() {
@@ -1939,7 +1931,6 @@ export class DualEngineSolver extends NedoSolver {
         this._gpuTimer.generation++;
         this._clearGpuTimerWindow();
         this.gpuMsPerStep = null;
-        this.gpuBusyFraction = null;
     }
 
     destroy() {
@@ -2043,7 +2034,6 @@ export class DualEngineSolver extends NedoSolver {
         if (didMeasure) {
             this._scheduleReadback();
         }
-        if (this._gpuTimer && !this._benchmarking) this._gpuTimer.wallSteps += stepsCompleted;
         if (timerSlot) {
             this._readGpuTimer(timerSlot, iterationsRun);
         }
