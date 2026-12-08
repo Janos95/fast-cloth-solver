@@ -127,6 +127,57 @@
             background: rgba(79, 70, 229, 0.16);
             color: #4338ca;
         }
+        /* The live FPS / ms-per-step readout lives in .hud-fps; hide the runtime's own
+           latency-based ms/step and the sim-time readout (and their separators). */
+        .hud-fps ~ .hud-sep,
+        .hud-perf,
+        .hud-time {
+            display: none;
+        }
+        /* GPU load pill, top middle of the viewport: yellow while the solver leaves the GPU mostly idle
+           (real-time playback, where macOS may lower GPU clocks), green when it keeps the GPU busy. */
+        .gpu-load-pill {
+            position: absolute;
+            top: 3.1rem; /* just below the HUD row, so it never collides with the HUD buttons */
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 2;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            padding: 0.35rem 0.7rem;
+            border-radius: 999px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            line-height: 1.2;
+            white-space: nowrap;
+            cursor: help;
+            -webkit-backdrop-filter: blur(14px) saturate(160%);
+            backdrop-filter: blur(14px) saturate(160%);
+            box-shadow: 0 1px 4px #0000000f;
+        }
+        .gpu-load-pill[hidden] { display: none; }
+        .gpu-load-pill::before {
+            content: "";
+            width: 0.45rem;
+            height: 0.45rem;
+            border-radius: 999px;
+            background: currentColor;
+        }
+        .gpu-load-pill[data-state="partial"] {
+            color: light-dark(#92400e, #fcd34d);
+            background: light-dark(#fef3c7e6, #451a03d9);
+            border: 1px solid light-dark(#f59e0b80, #f59e0b66);
+        }
+        .gpu-load-pill[data-state="full"] {
+            color: light-dark(#065f46, #6ee7b7);
+            background: light-dark(#d1fae5e6, #022c22d9);
+            border: 1px solid light-dark(#10b98180, #10b98166);
+        }
+        /* Narrow viewports: the top HUD row wraps, so sit at the bottom instead. */
+        @media (width < 40rem) {
+            .gpu-load-pill { top: auto; bottom: 0.75rem; }
+        }
         .hud-fps {
             font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
             font-variant-numeric: tabular-nums;
@@ -293,7 +344,7 @@
             </div>
         </div>
         <div class="solver-hero-right">
-            <div class="live-fps-pill" id="live-fps-pill" title="Estimated solver throughput (10 substeps / render frame)">
+            <div class="live-fps-pill" id="live-fps-pill" title="Solver speed in the current scene: measured GPU time per substep (10 substeps / render frame). ~ marks a rough latency-based estimate when GPU timestamps are unavailable.">
                 <span id="live-fps-val">— FPS</span>
             </div>
             <button type="button" class="bench-hero-btn" id="btn-bench" disabled>Benchmark Both</button>
@@ -354,22 +405,58 @@
     }
     syncEngineUI(initialEngine);
 
-    // Live solver FPS derived from the active panel's measured ms/step (10 substeps = 1 render frame)
+    // GPU load pill (one per viewport). gpuBusyFraction = share of wall-clock time the GPU spends on
+    // the solver; null when GPU timestamps are unavailable (or for NeDO), which hides the pill.
+    const GPU_FULL_LOAD = 0.85;
+    function updateGpuLoadPill(panel, busy) {
+        for (const p of document.querySelectorAll(".gpu-load-pill")) {
+            if (p.closest('[role="tabpanel"]') !== panel) p.hidden = true;
+        }
+        const stage = panel.querySelector(".sim-stage");
+        if (!stage) return;
+        let pill = stage.querySelector(".gpu-load-pill");
+        if (!(busy >= 0)) {
+            if (pill) pill.hidden = true;
+            return;
+        }
+        if (!pill) {
+            pill = document.createElement("div");
+            pill.className = "gpu-load-pill";
+            pill.setAttribute("role", "status");
+            stage.append(pill);
+        }
+        const pct = Math.round(busy * 100);
+        const full = busy >= GPU_FULL_LOAD;
+        pill.hidden = false;
+        pill.dataset.state = full ? "full" : "partial";
+        pill.textContent = full ? "GPU fully loaded" : "GPU not fully loaded · clocks may be reduced";
+        pill.title = full
+            ? `The solver keeps the GPU busy ~${pct}% of the time, so it should be running at full clocks.`
+            : `The solver keeps the GPU busy only ~${pct}% of the time (it runs in real time and then waits). ` +
+              "macOS may lower GPU clocks while it idles, so the measured step time is likely slower than " +
+              "the solver's full-speed time. The benchmark runs at full load.";
+    }
+
+    // Live solver speed (10 substeps = 1 render frame). Prefer the solver's measured GPU time per
+    // substep (timestamp queries); fall back to the runtime's latency-based ms/step, marked "~".
     setInterval(() => {
         const panel = document.querySelector('[role="tabpanel"]:not([hidden])');
         if (!panel) return;
-        const perfEl = panel.querySelector('[data-role="hud-perf"]');
         const fpsEl = panel.querySelector('[data-role="hud-fps"]');
-        const m = perfEl?.textContent?.match(/([\d.]+)\s*ms\/step/);
-        if (m) {
-            const ms = parseFloat(m[1]);
-            if (ms > 0) {
-                const fps = 100 / ms;
-                const txt = fps >= 100 ? `${Math.round(fps)} FPS` : `${fps.toFixed(1)} FPS`;
-                if (fpsEl) fpsEl.textContent = txt;
-                liveFpsVal.innerHTML = `${txt} <span class="fps-sub">(${ms.toFixed(ms < 10 ? 2 : 1)} ms)</span>`;
-            }
+        let ms = activeSolver?.gpuMsPerStep;
+        let approx = "";
+        if (!(ms > 0)) {
+            const m = panel.querySelector('[data-role="hud-perf"]')?.textContent?.match(/([\d.]+)\s*ms\/step/);
+            ms = m ? parseFloat(m[1]) : NaN;
+            approx = "~";
         }
+        updateGpuLoadPill(panel, ms > 0 ? activeSolver?.gpuBusyFraction : null);
+        if (!(ms > 0)) return;
+        const fps = 100 / ms;
+        const fpsTxt = `${approx}${fps >= 100 ? Math.round(fps) : fps.toFixed(1)} FPS`;
+        const msTxt = `${ms.toFixed(ms < 10 ? 2 : 1)} ms/step`;
+        if (fpsEl) fpsEl.textContent = `${fpsTxt} · ${msTxt}`;
+        liveFpsVal.innerHTML = `${fpsTxt} <span class="fps-sub">(${msTxt})</span>`;
     }, 200);
 
     let activeSolver = null;
@@ -449,6 +536,17 @@
             if (wasPlaying) visibleToggle.click();
         }
     });
+
+    // The vendored runtime creates the shared device with only "shader-f16"; also request
+    // "timestamp-query" when available so the solver can measure live GPU time per substep.
+    if (globalThis.GPUAdapter) {
+        const requestDevice = GPUAdapter.prototype.requestDevice;
+        GPUAdapter.prototype.requestDevice = function (desc = {}) {
+            const features = new Set(desc.requiredFeatures ?? []);
+            if (this.features.has("timestamp-query")) features.add("timestamp-query");
+            return requestDevice.call(this, { ...desc, requiredFeatures: [...features] });
+        };
+    }
 
     try {
         await import("./vendor/nedo_runtime.js");

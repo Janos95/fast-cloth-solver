@@ -1646,6 +1646,7 @@ export class DualEngineSolver extends NedoSolver {
                 this._resetBroadphaseState();
             }
             this.uploadUniforms();
+            this._resetGpuTime();
         }
         globalThis.__FAST_CLOTH_DEFAULT_ENGINE = mode;
     }
@@ -1874,12 +1875,90 @@ export class DualEngineSolver extends NedoSolver {
         }
     }
 
+    // Live GPU time per substep (this.gpuMsPerStep) for the HUD. The viewer runs the sim in real
+    // time with small batches, so wall-clock latency says little about solver speed; instead each
+    // L-BFGS batch pass (outside benchmarks) carries begin/end timestamps when the device has
+    // "timestamp-query". Stays null otherwise, and for the NeDO engine (vendor-encoded pass).
+    // this.gpuBusyFraction = GPU ms per substep x substeps completed per wall-clock second: the share
+    // of real time the GPU spends on the solver. Well below 1 (e.g. real-time playback) means the GPU
+    // idles between batches, and macOS may then run it at reduced clocks.
+    _acquireGpuTimerSlot() {
+        if (this._benchmarking) return null;
+        if (this._gpuTimer === undefined) {
+            this._gpuTimer = null;
+            this.gpuMsPerStep = null;
+            this.gpuBusyFraction = null;
+            if (this.device.features.has("timestamp-query")) {
+                const slots = [];
+                for (let i = 0; i < 4; i++) {
+                    const slot = {
+                        querySet: this.device.createQuerySet({ type: "timestamp", count: 2 }),
+                        resolveBuf: makeBuf(this.device, 16, GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC, "gpuTimerResolve"),
+                        readBuf: makeBuf(this.device, 16, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, "gpuTimerRead"),
+                    };
+                    this.allBuffers.push(slot.resolveBuf, slot.readBuf);
+                    slots.push(slot);
+                }
+                this._gpuTimer = { all: slots, free: [...slots], accNs: 0, accIters: 0, wallSteps: 0, wallStart: performance.now(), generation: 0 };
+            }
+        }
+        return this._gpuTimer?.free.pop() ?? null;
+    }
+
+    _readGpuTimer(slot, iterationsRun) {
+        const timer = this._gpuTimer;
+        const generation = timer.generation;
+        slot.readBuf.mapAsync(GPUMapMode.READ).then(() => {
+            const [t0, t1] = new BigUint64Array(slot.readBuf.getMappedRange());
+            slot.readBuf.unmap();
+            timer.free.push(slot);
+            if (generation !== timer.generation || t1 <= t0 || iterationsRun === 0) return;
+            timer.accNs += Number(t1 - t0);
+            timer.accIters += iterationsRun;
+            // Publish once ~100 iterations (~20 substeps at K=5) have been measured
+            if (timer.accIters >= 100) {
+                const itersPerStep = Math.max(1, Math.round(this.params.iterations));
+                this.gpuMsPerStep = (timer.accNs / timer.accIters) * itersPerStep * 1e-6;
+                const stepsPerSec = timer.wallSteps / Math.max(1e-3, (performance.now() - timer.wallStart) * 1e-3);
+                this.gpuBusyFraction = Math.min(1, this.gpuMsPerStep * stepsPerSec * 1e-3);
+                this._clearGpuTimerWindow();
+            }
+        }).catch(() => {});
+    }
+
+    _clearGpuTimerWindow() {
+        const timer = this._gpuTimer;
+        timer.accNs = 0;
+        timer.accIters = 0;
+        timer.wallSteps = 0;
+        timer.wallStart = performance.now();
+    }
+
+    _resetGpuTime() {
+        if (!this._gpuTimer) return;
+        this._gpuTimer.generation++;
+        this._clearGpuTimerWindow();
+        this.gpuMsPerStep = null;
+        this.gpuBusyFraction = null;
+    }
+
+    destroy() {
+        for (const slot of this._gpuTimer?.all ?? []) slot.querySet.destroy();
+        super.destroy();
+    }
+
     advanceSteps(maxIterations, maxSteps, wantReadback = false) {
         if (this.engine !== "cblbfgs" || !this.cbPipes || !this.bpPipes) {
             return super.advanceSteps(maxIterations, maxSteps, wantReadback);
         }
         const enc = this.device.createCommandEncoder({ label: "cblbfgs_batch" });
-        const pass = enc.beginComputePass({ label: "cblbfgs_compute" });
+        const timerSlot = this._acquireGpuTimerSlot();
+        const pass = enc.beginComputePass({
+            label: "cblbfgs_compute",
+            ...(timerSlot && {
+                timestampWrites: { querySet: timerSlot.querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 },
+            }),
+        });
         let remIters = Math.max(1, maxIterations);
         let stepsCompleted = 0;
         let iterationsRun = 0;
@@ -1956,9 +2035,17 @@ export class DualEngineSolver extends NedoSolver {
         if (didMeasure) {
             enc.copyBufferToBuffer(this.scalarsBuf, 0, this.scalarsReadBuf, 0, 112);
         }
+        if (timerSlot) {
+            enc.resolveQuerySet(timerSlot.querySet, 0, 2, timerSlot.resolveBuf, 0);
+            enc.copyBufferToBuffer(timerSlot.resolveBuf, 0, timerSlot.readBuf, 0, 16);
+        }
         this.device.queue.submit([enc.finish()]);
         if (didMeasure) {
             this._scheduleReadback();
+        }
+        if (this._gpuTimer && !this._benchmarking) this._gpuTimer.wallSteps += stepsCompleted;
+        if (timerSlot) {
+            this._readGpuTimer(timerSlot, iterationsRun);
         }
         return { stepsCompleted, iterationsRun };
     }
@@ -2002,7 +2089,17 @@ export class DualEngineSolver extends NedoSolver {
     }
 
     // Apples-to-apples pure GPU compute benchmark for either engine ("cblbfgs" | "nedo")
-    async benchmarkEngine(mode, nSteps = 300, warmup = 10, iters = this.params.iterations, batchSize = 10) {
+    async benchmarkEngine(...args) {
+        this._benchmarking = true; // no live-timer timestamp writes inside timed benchmark batches
+        try {
+            return await this._runBenchmark(...args);
+        } finally {
+            this._benchmarking = false;
+            this._resetGpuTime();
+        }
+    }
+
+    async _runBenchmark(mode, nSteps = 300, warmup = 10, iters = this.params.iterations, batchSize = 10) {
         const prevEngine = this.engine;
         const prevIters = this.params.iterations;
         this.setEngine(mode);
