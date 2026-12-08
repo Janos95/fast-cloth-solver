@@ -1,25 +1,26 @@
+// @SUBGROUP_ENABLE
 // =========================================================================
-// Pure-WGSL Port of fast-cloth-solver CUDA Broadphase & DAT Pipeline:
-//   1. 16^3 Counting-Sort Spatial Hash (single-dispatch prefix sum, <100 KB!)
-//   2. Exact CSR Topological + Rest-Exclusion Filter (binary search)
+// Pure-WGSL Broadphase & DAT Pipeline:
+//   1. 16^3 Counting-Sort Spatial Hash (single-dispatch prefix sum, <100 KB)
+//   2. CSR Topological + Rest-Exclusion Filter (binary search)
 //   3. GPU SE(3) Rigid-Body Recentering (Higham polar decomposition + Chebyshev)
 //   4. Two-Level Narrowband Compaction (outer -> tight grad_vt/ee & dat_vt/ee)
 //   5. Exact NeDO-Matching DAT Separating Planes (fused VT+undirected EE)
 //
-// Strictly <= 7 storage buffers/stage & <= 4 KB workgroup memory (min WebGPU spec).
+// <= 8 storage buffers/stage & <= 4 KB workgroup memory (min WebGPU spec).
 // =========================================================================
 
-const HASH_DIM: u32 = 16u;
-const HASH_MASK: i32 = 15;
-const HASH_CELLS: u32 = 4096u;
+const HASH_X_MASK: i32 = 31;
+const HASH_Y_MASK: i32 = 15;
+const HASH_Z_MASK: i32 = 31;
 
-// bpHash (array<atomic<u32>>, 24578 u32s = 98.3 KB):
-const H_F_COUNTS: u32  = 0u;      // 4096
-const H_E_COUNTS: u32  = 4096u;   // 4096
-const H_F_OFFSETS: u32 = 8192u;   // 4097
-const H_E_OFFSETS: u32 = 12289u;  // 4097
-const H_F_CURSORS: u32 = 16386u;  // 4096
-const H_E_CURSORS: u32 = 20482u;  // 4096
+// bpHash (array<atomic<u32>>, 98312 u32s = 393 KB, 32x16x32 grid, all sections vec4-aligned):
+const H_F_COUNTS: u32  = 0u;       // 16384
+const H_E_COUNTS: u32  = 16384u;   // 16384
+const H_F_OFFSETS: u32 = 32768u;   // 16385 (+3 pad)
+const H_E_OFFSETS: u32 = 49156u;   // 16385 (+3 pad)
+const H_F_CURSORS: u32 = 65544u;   // 16384
+const H_E_CURSORS: u32 = 81928u;   // 16384
 
 // bpMeta (array<atomic<u32>>, 128 u32s) indices:
 const M_OUTER_VT: u32    = 0u;
@@ -32,7 +33,6 @@ const M_OUTER_VALID: u32 = 6u;
 const M_NB_VALID: u32    = 7u;
 const M_NEED_OUTER: u32  = 8u;
 const M_NEED_NB: u32     = 9u;
-const M_NEED_SE3: u32    = 10u;
 const M_MAX_EXT_F: u32   = 11u;
 const M_MAX_EXT_E: u32   = 12u;
 const M_INV_CELL_F: u32  = 13u;
@@ -52,6 +52,9 @@ const M_DAT_WG_VT: u32   = 25u;
 const M_DAT_WG_EE: u32   = 26u;
 const M_NB_RAN: u32      = 27u;
 const M_OUTER_RAN: u32   = 28u;
+const M_SE3_REJECTED: u32 = 29u;
+const M_MAX_OUTER_R: u32 = 30u;
+const M_OVF_STEP: u32    = 31u; // 1 when current pair lists overflowed -> zero ball budget until clean rebuild
 // SE(3) accumulators in bpMeta[32..79]:
 const M_SE3_MAX_D0: u32     = 32u; // ordered-u32 max(dist^2(pos, oref), dist^2(target, oref))
 const M_SE3_MAX_P0_OLD: u32 = 33u; // ordered-u32 max dist^2(pos, old oref)
@@ -63,27 +66,51 @@ const M_SE3_LO_Z: u32       = 38u; // ordered-u32 min z
 const M_SE3_HI_X: u32       = 39u; // ordered-u32 max x
 const M_SE3_HI_Y: u32       = 40u; // ordered-u32 max y
 const M_SE3_HI_Z: u32       = 41u; // ordered-u32 max z
+const M_ADAPT_CAP: u32      = 42u; // bitcast f32 dynamic maxOuterR cap (0 = use uniform maxOuterR)
 // SE(3) float matrix R[0..8] at 48..56, means[0..5] at 58..63, H[0..8] at 64..72:
 const M_SE3_R: u32       = 48u;
 const M_SE3_MEANS: u32   = 58u;
 const M_SE3_H: u32       = 64u;
+// Per-axis primitive extents, mesh AABB, and unwrapped cell bounds for 32x16x32 tight hash:
+const M_MAX_EXT_F_X: u32 = 74u;
+const M_MAX_EXT_F_Y: u32 = 75u;
+const M_MAX_EXT_F_Z: u32 = 76u;
+const M_MAX_EXT_E_X: u32 = 77u;
+const M_MAX_EXT_E_Y: u32 = 78u;
+const M_MAX_EXT_E_Z: u32 = 79u;
+const M_MESH_LO_X: u32   = 80u;
+const M_MESH_LO_Y: u32   = 81u;
+const M_MESH_LO_Z: u32   = 82u;
+const M_MESH_HI_X: u32   = 83u;
+const M_MESH_HI_Y: u32   = 84u;
+const M_MESH_HI_Z: u32   = 85u;
+const M_CELL_F_MIN_X: u32 = 86u;
+const M_CELL_F_MIN_Y: u32 = 87u;
+const M_CELL_F_MIN_Z: u32 = 88u;
+const M_CELL_F_MAX_X: u32 = 89u;
+const M_CELL_F_MAX_Y: u32 = 90u;
+const M_CELL_F_MAX_Z: u32 = 91u;
+const M_CELL_E_MIN_X: u32 = 92u;
+const M_CELL_E_MIN_Y: u32 = 93u;
+const M_CELL_E_MIN_Z: u32 = 94u;
+const M_CELL_E_MAX_X: u32 = 95u;
+const M_CELL_E_MAX_Y: u32 = 96u;
+const M_CELL_E_MAX_Z: u32 = 97u;
 
 // bpIndirect (array<u32>, 64 u32s = 16 indirect slots of 4 u32s = 256 bytes):
 const IND_HASH_PREP: u32  = 0u;   // byte 0   (wgF + wgE + wgV)
 const IND_HASH_PRIM: u32  = 4u;   // byte 16  (wgF + wgE)
 const IND_PREFIX_2: u32   = 8u;   // byte 32  (2 wgs: faces + edges)
 const IND_QUERY_VTEE: u32 = 12u;  // byte 48  (wgSV + wgE)
-const IND_HASH_1: u32     = 16u;  // byte 64  (1 wg)
 const IND_NB_PREP: u32    = 20u;  // byte 80  (wgV)
 const IND_NB_AABBS: u32   = 24u;  // byte 96  (wgF + wgE)
 const IND_NB_VTEE: u32    = 28u;  // byte 112 (wgNbVt + wgNbEe)
-const IND_NB_1: u32       = 32u;  // byte 128 (1 wg)
 const IND_GRAD_VTEE: u32  = 36u;  // byte 144 (wgGradVt + wgGradEe)
 const IND_DAT_VTEE: u32   = 40u;  // byte 160 (wgDatVt + wgDatEe)
 const IND_SE3_V: u32      = 44u;  // byte 176 (wgV)
 const IND_SE3_1: u32      = 48u;  // byte 192 (1 wg)
-const IND_PRED_V: u32     = 52u;  // byte 208 (wgV)
-const IND_PRED_DAT: u32   = 56u;  // byte 224 (wgDatVt + wgDatEe if predActive)
+const IND_PRED_V: u32     = 52u;  // byte 208 (wgV when predictor Pass 1 hit ball budget)
+const IND_PRED_DAT: u32   = 56u;  // byte 224 (wgDatVt + wgDatEe for Pass 2)
 
 struct BpUniforms {
     V: u32,
@@ -96,10 +123,10 @@ struct BpUniforms {
     maxSubVt: u32,
     maxSubEe: u32,
 
-    queryRadius: f32,
+    maxOuterR: f32,
     clothRadius: f32,
     datGamma: f32,
-    datRadius: f32,
+    calmOuterR: f32,
 
     edgeEps: f32,
     wgV: u32,
@@ -133,6 +160,12 @@ struct BpUniforms {
     offDatVt: u32,
     offDatEe: u32,
     gravDisp: f32,
+
+    // Analytic tabletop box derived from mesh.table (all zero when scene has no table):
+    tableCenterY: f32,
+    tableHalfX: f32,
+    tableHalfY: f32,
+    tableHalfZ: f32,
 };
 
 struct SimScalars {
@@ -303,28 +336,208 @@ fn setIndirectSlot(ind: ptr<storage, array<u32>, read_write>, slot: u32, x: u32)
 }
 
 fn hashCellKey(p: vec3<f32>, invCell: f32) -> u32 {
-    let kx = u32(i32(floor(p.x * invCell)) & HASH_MASK);
-    let ky = u32(i32(floor(p.y * invCell)) & HASH_MASK);
-    let kz = u32(i32(floor(p.z * invCell)) & HASH_MASK);
-    return kx | (ky << 4u) | (kz << 8u);
+    let kx = u32(i32(floor(p.x * invCell)) & HASH_X_MASK);
+    let ky = u32(i32(floor(p.y * invCell)) & HASH_Y_MASK);
+    let kz = u32(i32(floor(p.z * invCell)) & HASH_Z_MASK);
+    return kx | (ky << 5u) | (kz << 9u);
 }
 
 // =========================================================================
-// 1. Step Start Check + Incremental SE(3) Recentering + StepAux Pack (7 storage bufs)
+// 0. Fused Step Prepare (Body Contact + Inertial + StepAux Pack + Pred Init)
+//    (2 uniforms + 8 storage buffers)
+// =========================================================================
+
+struct SimUniforms {
+    vertexCount: u32,
+    tetCount: u32,
+    surfVertexCount: u32,
+    surfFaceCount: u32,
+    surfEdgeCount: u32,
+    maxVtPairs: u32,
+    maxEePairs: u32,
+    numPoolGroups: u32,
+    dt: f32,
+    invDt2: f32,
+    gravity: f32,
+    mu: f32,
+    lam: f32,
+    alpha: f32,
+    bodyRadius: f32,
+    bodyStiffness: f32,
+    clothRadius: f32,
+    clothStiffness: f32,
+    friction: f32,
+    frictionEps: f32,
+    queryRadius: f32,
+    restExclRadius: f32,
+    datGamma: f32,
+    datRadius: f32,
+    edgeParallelEps: f32,
+    groundHalfX: f32,
+    groundHalfY: f32,
+    groundHalfZ: f32,
+    grabVertex: u32,
+    grabStiffness: f32,
+    grabRadius: f32,
+    sphereRadius: f32,
+    grabTargetX: f32,
+    grabTargetY: f32,
+    grabTargetZ: f32,
+    sphereTurn: f32,
+    maxContribs: u32,
+    wgRefit: u32,
+    bodyFriction: f32,
+    topologicalRings: u32,
+    massDamping: f32,
+    relDamping: f32,
+    sleepSpeed: f32,
+    sleepFactor: f32,
+};
+
+@group(0) @binding(0) var<uniform> ps_u: SimUniforms;
+@group(0) @binding(1) var<storage, read> ps_pos: array<f32>;
+@group(0) @binding(2) var<storage, read> ps_vel: array<f32>;
+@group(0) @binding(3) var<storage, read_write> ps_cand: array<f32>;
+@group(0) @binding(4) var<storage, read_write> ps_disp: array<f32>;
+@group(0) @binding(5) var<storage, read_write> ps_frac: array<u32>;
+@group(0) @binding(6) var<storage, read_write> ps_stepAux: array<f32>;
+@group(0) @binding(7) var<storage, read_write> ps_meta: array<atomic<u32>>;
+@group(0) @binding(8) var<storage, read_write> ps_scalars: SimScalars;
+@group(0) @binding(9) var<uniform> ps_bp: BpUniforms;
+
+fn ps_queryBox(p: vec3<f32>, c: vec3<f32>, b: vec3<f32>) -> array<vec3<f32>, 2> {
+    let lp = p - c;
+    let q = clamp(lp, -b, b);
+    let diff = lp - q;
+    let d2 = dot(diff, diff);
+    if (d2 > 1.0e-18) {
+        return array<vec3<f32>, 2>(c + q, diff * inverseSqrt(d2));
+    }
+    let dxPos = b.x - lp.x;
+    let dxNeg = lp.x + b.x;
+    let dyPos = b.y - lp.y;
+    let dyNeg = lp.y + b.y;
+    let dzPos = b.z - lp.z;
+    let dzNeg = lp.z + b.z;
+
+    var best = dyPos;
+    var closest = vec3<f32>(p.x, c.y + b.y, p.z);
+    var normal = vec3<f32>(0.0, 1.0, 0.0);
+
+    if (dyNeg < best) { best = dyNeg; closest = vec3<f32>(p.x, c.y - b.y, p.z); normal = vec3<f32>(0.0, -1.0, 0.0); }
+    if (dxPos < best) { best = dxPos; closest = vec3<f32>(c.x + b.x, p.y, p.z); normal = vec3<f32>(1.0, 0.0, 0.0); }
+    if (dxNeg < best) { best = dxNeg; closest = vec3<f32>(c.x - b.x, p.y, p.z); normal = vec3<f32>(-1.0, 0.0, 0.0); }
+    if (dzPos < best) { best = dzPos; closest = vec3<f32>(p.x, p.y, c.z + b.z); normal = vec3<f32>(0.0, 0.0, 1.0); }
+    if (dzNeg < best) { closest = vec3<f32>(p.x, p.y, c.z - b.z); normal = vec3<f32>(0.0, 0.0, -1.0); }
+    return array<vec3<f32>, 2>(closest, normal);
+}
+
+fn ps_closestBody(p: vec3<f32>) -> array<vec3<f32>, 2> {
+    let ground = ps_queryBox(
+        p,
+        vec3<f32>(0.0, -ps_u.groundHalfY, 0.0),
+        vec3<f32>(ps_u.groundHalfX, ps_u.groundHalfY, ps_u.groundHalfZ),
+    );
+    if (ps_u.tetCount > 0u) {
+        return ground;
+    }
+    let groundSd = dot(p - ground[0], ground[1]);
+    if (ps_u.sphereRadius > 0.0) {
+        let center = vec3<f32>(0.0, ps_u.sphereRadius, 0.0);
+        let d = p - center;
+        let d2 = dot(d, d);
+        let dist = sqrt(d2);
+        let sphereSd = dist - ps_u.sphereRadius;
+        if (sphereSd < groundSd) {
+            let n = select(vec3<f32>(0.0, 1.0, 0.0), d / dist, d2 > 1.0e-18);
+            return array<vec3<f32>, 2>(center + n * ps_u.sphereRadius, n);
+        }
+        return ground;
+    }
+    if (ps_bp.tableHalfY > 0.0) {
+        let table = ps_queryBox(
+            p,
+            vec3<f32>(0.0, ps_bp.tableCenterY, 0.0),
+            vec3<f32>(ps_bp.tableHalfX, ps_bp.tableHalfY, ps_bp.tableHalfZ),
+        );
+        let tableSd = dot(p - table[0], table[1]);
+        if (tableSd < groundSd) {
+            return table;
+        }
+    }
+    return ground;
+}
+
+@compute @workgroup_size(64)
+fn bp_prepare_step(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i == 0u) {
+        atomicStore(&ps_scalars.invertedTets, 0u);
+        atomicStore(&ps_scalars.lowestYU32, f2o(1.0e9));
+        atomicStore(&ps_scalars.maxSpeedSqU32, 0u);
+        atomicStore(&ps_scalars.vtOverflow, atomicLoad(&ps_meta[M_VT_OVF]));
+        atomicStore(&ps_scalars.eeOverflow, atomicLoad(&ps_meta[M_EE_OVF]));
+        atomicStore(&ps_scalars.contribCount, 0u);
+        atomicStore(&ps_scalars.contribOverflow, 0u);
+        atomicStore(&ps_scalars.detectCount, atomicLoad(&ps_meta[M_OUTER_REFS]));
+
+        atomicStore(&ps_meta[M_NEED_OUTER], 0u);
+        atomicStore(&ps_meta[M_NEED_NB], 0u);
+        atomicStore(&ps_meta[M_PRED_ACTIVE], 0u);
+        atomicStore(&ps_meta[M_SE3_MAX_D0], f2o(0.0));
+        atomicStore(&ps_meta[M_SE3_MAX_P0_OLD], f2o(0.0));
+        atomicStore(&ps_meta[M_SE3_MAX_P0], f2o(0.0));
+        atomicStore(&ps_meta[M_SE3_MAX_B], f2o(0.0));
+        atomicStore(&ps_meta[M_SE3_LO_X], f2o(1.0e30));
+        atomicStore(&ps_meta[M_SE3_LO_Y], f2o(1.0e30));
+        atomicStore(&ps_meta[M_SE3_LO_Z], f2o(1.0e30));
+        atomicStore(&ps_meta[M_SE3_HI_X], f2o(-1.0e30));
+        atomicStore(&ps_meta[M_SE3_HI_Y], f2o(-1.0e30));
+        atomicStore(&ps_meta[M_SE3_HI_Z], f2o(-1.0e30));
+    }
+    if (i < 15u) {
+        atomicStore(&ps_meta[M_SE3_MEANS + i], bitcast<u32>(0.0f));
+    }
+    let V = ps_u.vertexCount;
+    if (i >= V) { return; }
+
+    let x = ldV3_ro(&ps_pos, i);
+    let v = ldV3_ro(&ps_vel, i);
+    let inert = x + ps_u.dt * v;
+    let gravDisp = ps_u.gravity * ps_u.dt * ps_u.dt;
+    let tgt = inert - vec3<f32>(0.0, gravDisp, 0.0);
+
+    stV3(&ps_cand, i, x);
+    stV3(&ps_disp, i, tgt - x);
+    ps_frac[i] = bitcast<u32>(1.0f);
+
+    let bc = ps_closestBody(x);
+    // Interleaved 12-float per-vertex dynamic slice: [cur.xyz, inertial.xyz, bPt.xyz, bN.xyz]
+    let dOff = 5u * V + i * 12u;
+    ps_stepAux[dOff + 0u] = x.x;     ps_stepAux[dOff + 1u] = x.y;     ps_stepAux[dOff + 2u] = x.z;
+    ps_stepAux[dOff + 3u] = inert.x; ps_stepAux[dOff + 4u] = inert.y; ps_stepAux[dOff + 5u] = inert.z;
+    ps_stepAux[dOff + 6u] = bc[0].x; ps_stepAux[dOff + 7u] = bc[0].y; ps_stepAux[dOff + 8u] = bc[0].z;
+    ps_stepAux[dOff + 9u] = bc[1].x; ps_stepAux[dOff + 10u] = bc[1].y; ps_stepAux[dOff + 11u] = bc[1].z;
+}
+
+// =========================================================================
+// 1. Incremental SE(3) Rigid Recentering (4 storage bufs; used on tet bodies)
 // =========================================================================
 
 @group(0) @binding(0) var<uniform> s_u: BpUniforms;
 @group(0) @binding(1) var<storage, read> s_pos: array<f32>;
-@group(0) @binding(2) var<storage, read> s_target: array<f32>;
-@group(0) @binding(3) var<storage, read> s_bodyContact: array<f32>;
-@group(0) @binding(4) var<storage, read_write> s_cand: array<f32>;
-@group(0) @binding(5) var<storage, read_write> s_ref: array<f32>;
-@group(0) @binding(6) var<storage, read_write> s_meta: array<atomic<u32>>;
-@group(0) @binding(7) var<storage, read_write> s_stepAux: array<f32>;
+@group(0) @binding(2) var<storage, read> s_stepAux: array<f32>;
+@group(0) @binding(3) var<storage, read_write> s_ref: array<f32>;
+@group(0) @binding(4) var<storage, read_write> s_meta: array<atomic<u32>>;
 
 var<workgroup> se3_smem0: array<vec4<f32>, 64>;
 var<workgroup> se3_smem1: array<vec4<f32>, 64>;
 var<workgroup> se3_smem2: array<vec4<f32>, 64>;
+
+fn se3_ldInert(V: u32, i: u32) -> vec3<f32> {
+    let o = 5u * V + i * 12u + 3u;
+    return vec3<f32>(s_stepAux[o], s_stepAux[o + 1u], s_stepAux[o + 2u]);
+}
 
 fn se3_meta_add_f32(idx: u32, delta: f32) {
     if (delta == 0.0) { return; }
@@ -337,9 +550,9 @@ fn se3_meta_add_f32(idx: u32, delta: f32) {
     }
 }
 
-fn clampedSe3Half(a: vec3<f32>, b: vec3<f32>, datRadius: f32) -> vec3<f32> {
+fn clampedSe3Half(a: vec3<f32>, b: vec3<f32>, outerR: f32) -> vec3<f32> {
     let half = 0.5 * (b - a);
-    let maxSh = 0.85 * datRadius;
+    let maxSh = 0.85 * outerR;
     let h2 = dot(half, half);
     if (h2 > maxSh * maxSh) {
         return half * (maxSh * inverseSqrt(h2));
@@ -347,78 +560,45 @@ fn clampedSe3Half(a: vec3<f32>, b: vec3<f32>, datRadius: f32) -> vec3<f32> {
     return half;
 }
 
-@compute @workgroup_size(64)
-fn bp_step_prep_reset(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i == 0u) {
-        atomicStore(&s_meta[M_NEED_OUTER], 0u);
-        atomicStore(&s_meta[M_NEED_NB], 0u);
-        atomicStore(&s_meta[M_NEED_SE3], 0u);
-        atomicStore(&s_meta[M_PRED_ACTIVE], 1u);
-        atomicStore(&s_meta[M_SE3_MAX_D0], f2o(0.0));
-        atomicStore(&s_meta[M_SE3_MAX_P0_OLD], f2o(0.0));
-        atomicStore(&s_meta[M_SE3_MAX_P0], f2o(0.0));
-        atomicStore(&s_meta[M_SE3_MAX_B], f2o(0.0));
-        atomicStore(&s_meta[M_SE3_LO_X], f2o(1.0e30));
-        atomicStore(&s_meta[M_SE3_LO_Y], f2o(1.0e30));
-        atomicStore(&s_meta[M_SE3_LO_Z], f2o(1.0e30));
-        atomicStore(&s_meta[M_SE3_HI_X], f2o(-1.0e30));
-        atomicStore(&s_meta[M_SE3_HI_Y], f2o(-1.0e30));
-        atomicStore(&s_meta[M_SE3_HI_Z], f2o(-1.0e30));
-    }
-    if (i < 15u) {
-        atomicStore(&s_meta[M_SE3_MEANS + i], bitcast<u32>(0.0f));
-    }
-}
-
-// Copies pos -> cand, packs [cur, inertial, bodyContact] into stepAux for fused gather+VE,
-// and computes max dist^2 to outerRef + incremental SE(3) means in ONE pass!
+// Computes max dist^2 to outerRef + incremental SE(3) means (skips when outer invalid or latched)
 @compute @workgroup_size(64)
 fn bp_se3_means_check(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>
 ) {
+    let outerValid = (atomicLoad(&s_meta[M_OUTER_VALID]) != 0u) && (atomicLoad(&s_meta[M_SE3_REJECTED]) == 0u);
     let lid = lid_v.x;
     let i = gid.x;
     let V = s_u.V;
-    let valid = i < V;
-    let outerValid = atomicLoad(&s_meta[M_OUTER_VALID]) != 0u;
 
     var dm = 0.0;
     var dp = 0.0;
+    var needGrow = false;
     var rb = vec3<f32>(0.0);
     var mid = vec3<f32>(0.0);
-    if (valid) {
+    if (outerValid && i < V) {
         let a = ldV3_ro(&s_pos, i);
-        let inrt = ldV3_ro(&s_target, i);
-        let b = inrt - vec3<f32>(0.0, s_u.gravDisp, 0.0);
-        stV3(&s_cand, i, a);
-
-        // Pack stepAux dynamic slices: [restMassH(5V), cur(3V), inertial(3V), bodyContact(6V)]
-        let curOff = 5u * V + i * 3u;
-        s_stepAux[curOff + 0u] = a.x; s_stepAux[curOff + 1u] = a.y; s_stepAux[curOff + 2u] = a.z;
-        let inrtOff = 8u * V + i * 3u;
-        s_stepAux[inrtOff + 0u] = inrt.x; s_stepAux[inrtOff + 1u] = inrt.y; s_stepAux[inrtOff + 2u] = inrt.z;
-        let bcSrc = i * 6u;
-        let bcDst = 11u * V + i * 6u;
-        s_stepAux[bcDst + 0u] = s_bodyContact[bcSrc + 0u];
-        s_stepAux[bcDst + 1u] = s_bodyContact[bcSrc + 1u];
-        s_stepAux[bcDst + 2u] = s_bodyContact[bcSrc + 2u];
-        s_stepAux[bcDst + 3u] = s_bodyContact[bcSrc + 3u];
-        s_stepAux[bcDst + 4u] = s_bodyContact[bcSrc + 4u];
-        s_stepAux[bcDst + 5u] = s_bodyContact[bcSrc + 5u];
-
-        if (outerValid) {
-            let oref = ldV3_rw(&s_ref, i);
-            let ch = clampedSe3Half(a, b, s_u.datRadius);
-            let bClamped = a + 2.0 * ch;
-            let da = a - oref;
-            let db = bClamped - oref;
-            dp = dot(da, da);
-            dm = max(dp, dot(db, db));
-            rb = ldV3_rw(&s_ref, V + i);
-            mid = a + ch;
+        let b = se3_ldInert(V, i) - vec3<f32>(0.0, s_u.gravDisp, 0.0);
+        let oref = ldV3_rw(&s_ref, i);
+        let rOut = s_ref[13u * V + i];
+        let invR2 = 1.0 / max(rOut * rOut, 1.0e-12);
+        let ba = b - a;
+        let capBits = atomicLoad(&s_meta[M_ADAPT_CAP]);
+        let capR = select(bitcast<f32>(capBits), s_u.maxOuterR, capBits == 0u);
+        if (dot(ba, ba) > (1.35 * rOut) * (1.35 * rOut) && rOut < capR * 0.95) {
+            needGrow = true;
         }
+        let ch = clampedSe3Half(a, b, rOut);
+        let bClamped = a + 2.0 * ch;
+        let da = a - oref;
+        let db = bClamped - oref;
+        dp = dot(da, da) * invR2;
+        dm = max(dp, dot(db, db) * invR2);
+        rb = ldV3_rw(&s_ref, V + i);
+        mid = a + ch;
+    }
+    if (needGrow) {
+        atomicStore(&s_meta[M_NEED_OUTER], 1u);
     }
 
     se3_smem0[lid] = vec4<f32>(rb, dm);
@@ -473,9 +653,10 @@ fn bp_se3_cov(
     var r2 = vec3<f32>(0.0);
     if (i < V) {
         let a = ldV3_ro(&s_pos, i);
-        let b = ldV3_ro(&s_target, i) - vec3<f32>(0.0, s_u.gravDisp, 0.0);
+        let b = se3_ldInert(V, i) - vec3<f32>(0.0, s_u.gravDisp, 0.0);
         let rb = ldV3_rw(&s_ref, V + i);
-        let d = (a + clampedSe3Half(a, b, s_u.datRadius)) - mc;
+        let rOut = s_ref[13u * V + i];
+        let d = (a + clampedSe3Half(a, b, rOut)) - mc;
         let p = rb - mr;
         r0 = d.x * p;
         r1 = d.y * p;
@@ -597,8 +778,9 @@ fn bp_se3_bounds(
         let rb = ldV3_rw(&s_ref, V + i);
         let rot = vec3<f32>(dot(r0, rb), dot(r1, rb), dot(r2, rb));
         let a = ldV3_ro(&s_pos, i);
-        let b = ldV3_ro(&s_target, i) - vec3<f32>(0.0, s_u.gravDisp, 0.0);
-        let bClamped = a + 2.0 * clampedSe3Half(a, b, s_u.datRadius);
+        let b = se3_ldInert(V, i) - vec3<f32>(0.0, s_u.gravDisp, 0.0);
+        let rOut = s_ref[13u * V + i];
+        let bClamped = a + 2.0 * clampedSe3Half(a, b, rOut);
         let d0 = a - rot;
         let d1 = bClamped - rot;
         lo = min(d0, d1);
@@ -646,12 +828,14 @@ fn bp_se3_verify(
         let rb = ldV3_rw(&s_ref, V + i);
         let nr = vec3<f32>(dot(r0, rb), dot(r1, rb), dot(r2, rb)) + tc;
         let a = ldV3_ro(&s_pos, i);
-        let b = ldV3_ro(&s_target, i) - vec3<f32>(0.0, s_u.gravDisp, 0.0);
-        let bClamped = a + 2.0 * clampedSe3Half(a, b, s_u.datRadius);
+        let b = se3_ldInert(V, i) - vec3<f32>(0.0, s_u.gravDisp, 0.0);
+        let rOut = s_ref[13u * V + i];
+        let invR2 = 1.0 / max(rOut * rOut, 1.0e-12);
+        let bClamped = a + 2.0 * clampedSe3Half(a, b, rOut);
         let d0v = a - nr;
         let d1v = bClamped - nr;
-        lp0 = dot(d0v, d0v);
-        lboth = max(lp0, dot(d1v, d1v));
+        lp0 = dot(d0v, d0v) * invR2;
+        lboth = max(lp0, dot(d1v, d1v) * invR2);
     }
     se3_smem0[lid] = vec4<f32>(lp0, lboth, 0.0, 0.0);
     workgroupBarrier();
@@ -674,12 +858,14 @@ fn bp_se3_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let maxP0 = o2f(atomicLoad(&s_meta[M_SE3_MAX_P0]));
     let maxB  = o2f(atomicLoad(&s_meta[M_SE3_MAX_B]));
     let oldD0 = o2f(atomicLoad(&s_meta[M_SE3_MAX_D0]));
-    let capR  = s_u.datRadius * 0.99;
-    let accept = (maxP0 < capR * capR) && (maxB < oldD0);
+    let cap2  = 0.99 * 0.99;
+    let accept = (maxP0 < cap2) && (maxB < oldD0);
     if (!accept) {
         if (i == 0u) {
+            // Latch rejection until the next outer rebuild so local deformations don't spam SE(3) every step
+            atomicStore(&s_meta[M_SE3_REJECTED], 1u);
             let oldP0 = o2f(atomicLoad(&s_meta[M_SE3_MAX_P0_OLD]));
-            if (oldP0 >= capR * capR) {
+            if (oldP0 >= cap2) {
                 atomicStore(&s_meta[M_NEED_OUTER], 1u);
             }
         }
@@ -708,35 +894,98 @@ fn bp_se3_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(1)
 fn bp_se3_decide() {
     let outerValid = atomicLoad(&si_meta[M_OUTER_VALID]) != 0u;
+    let rejected = atomicLoad(&si_meta[M_SE3_REJECTED]) != 0u;
+    let needOuter = atomicLoad(&si_meta[M_NEED_OUTER]) != 0u;
     let d0 = o2f(atomicLoad(&si_meta[M_SE3_MAX_D0]));
-    let safeR = si_u.datRadius * 0.78;
-    let doSe3 = outerValid && (d0 >= safeR * safeR);
+    let doSe3 = outerValid && !rejected && !needOuter && (d0 >= 0.78 * 0.78);
     if (!outerValid) {
         atomicStore(&si_meta[M_NEED_OUTER], 1u);
     }
-    atomicStore(&si_meta[M_NEED_SE3], select(0u, 1u, doSe3));
     setIndirectSlot(&si_ind, IND_SE3_V, select(0u, si_u.wgV, doSe3));
     setIndirectSlot(&si_ind, IND_SE3_1, select(0u, 1u, doSe3));
 }
 
+// Single indirect setup for both outer hash and inner narrowband refreshes.
 @compute @workgroup_size(1)
 fn bp_set_outer_indirect() {
-    let need = (atomicLoad(&si_meta[M_NEED_OUTER]) != 0u) || (atomicLoad(&si_meta[M_OUTER_VALID]) == 0u);
-    atomicStore(&si_meta[M_OUTER_RAN], select(0u, 1u, need));
-    if (need) {
+    let needOuter = (atomicLoad(&si_meta[M_NEED_OUTER]) != 0u) || (atomicLoad(&si_meta[M_OUTER_VALID]) == 0u);
+    let needNb = (!needOuter) && ((atomicLoad(&si_meta[M_NEED_NB]) != 0u) || (atomicLoad(&si_meta[M_NB_VALID]) == 0u));
+
+    // Clear Pass-2 indirect slots whenever refresh runs; bp_nb_finalize arms them if M_PRED_ACTIVE != 0.
+    setIndirectSlot(&si_ind, IND_PRED_V,   0u);
+    setIndirectSlot(&si_ind, IND_PRED_DAT, 0u);
+
+    if (needOuter) {
+        atomicStore(&si_meta[M_SE3_REJECTED], 0u);
         atomicStore(&si_meta[M_MAX_EXT_F], f2o(0.0));
         atomicStore(&si_meta[M_MAX_EXT_E], f2o(0.0));
+        atomicStore(&si_meta[M_MAX_OUTER_R], f2o(0.0));
+        atomicStore(&si_meta[M_MAX_EXT_F_X], 0u);
+        atomicStore(&si_meta[M_MAX_EXT_F_Y], 0u);
+        atomicStore(&si_meta[M_MAX_EXT_F_Z], 0u);
+        atomicStore(&si_meta[M_MAX_EXT_E_X], 0u);
+        atomicStore(&si_meta[M_MAX_EXT_E_Y], 0u);
+        atomicStore(&si_meta[M_MAX_EXT_E_Z], 0u);
+        atomicStore(&si_meta[M_MESH_LO_X], f2o(1.0e30));
+        atomicStore(&si_meta[M_MESH_LO_Y], f2o(1.0e30));
+        atomicStore(&si_meta[M_MESH_LO_Z], f2o(1.0e30));
+        atomicStore(&si_meta[M_MESH_HI_X], f2o(-1.0e30));
+        atomicStore(&si_meta[M_MESH_HI_Y], f2o(-1.0e30));
+        atomicStore(&si_meta[M_MESH_HI_Z], f2o(-1.0e30));
         atomicStore(&si_meta[M_OUTER_VT], 0u);
         atomicStore(&si_meta[M_OUTER_EE], 0u);
+        // Outer query emits grad & dat pairs directly (skipping narrowband rebuild on outer steps)
+        atomicStore(&si_meta[M_GRAD_VT], 0u);
+        atomicStore(&si_meta[M_GRAD_EE], 0u);
+        atomicStore(&si_meta[M_DAT_VT], 0u);
+        atomicStore(&si_meta[M_DAT_EE], 0u);
+        atomicStore(&si_meta[M_OUTER_RAN], 1u);
+        atomicStore(&si_meta[M_NB_RAN], 1u);
         atomicAdd(&si_meta[M_OUTER_REFS], 1u);
+
+        // 8 lanes/query (8 queries per 64-thread workgroup) -> balances tail stragglers with high occupancy
+        let wgSVq = (si_u.surfV + 7u) >> 3u;
+        let wgEq  = (si_u.E + 7u) >> 3u;
+        setIndirectSlot(&si_ind, IND_HASH_PREP,  si_u.wgFE + si_u.wgV);
+        setIndirectSlot(&si_ind, IND_HASH_PRIM,  si_u.wgFE);
+        setIndirectSlot(&si_ind, IND_PREFIX_2,   2u);
+        setIndirectSlot(&si_ind, IND_QUERY_VTEE, wgSVq + wgEq);
+        setIndirectSlot(&si_ind, IND_NB_PREP,    0u);
+        setIndirectSlot(&si_ind, IND_NB_AABBS,   0u);
+        setIndirectSlot(&si_ind, IND_NB_VTEE,    0u);
+    } else if (needNb) {
+        atomicStore(&si_meta[M_GRAD_VT], 0u);
+        atomicStore(&si_meta[M_GRAD_EE], 0u);
+        atomicStore(&si_meta[M_DAT_VT], 0u);
+        atomicStore(&si_meta[M_DAT_EE], 0u);
+        atomicStore(&si_meta[M_OUTER_RAN], 0u);
+        atomicStore(&si_meta[M_NB_RAN], 1u);
+
+        let ovt = atomicLoad(&si_meta[M_OUTER_VT]);
+        let oee = atomicLoad(&si_meta[M_OUTER_EE]);
+        let wgVt = select(0u, min((ovt + 127u) / 128u, 2048u), ovt > 0u);
+        let wgEe = select(0u, min((oee + 127u) / 128u, 2048u), oee > 0u);
+        atomicStore(&si_meta[M_NB_WG_VT], wgVt);
+        atomicStore(&si_meta[M_NB_WG_EE], wgEe);
+
+        setIndirectSlot(&si_ind, IND_HASH_PREP,  0u);
+        setIndirectSlot(&si_ind, IND_HASH_PRIM,  0u);
+        setIndirectSlot(&si_ind, IND_PREFIX_2,   0u);
+        setIndirectSlot(&si_ind, IND_QUERY_VTEE, 0u);
+        setIndirectSlot(&si_ind, IND_NB_PREP,    si_u.wgV);
+        setIndirectSlot(&si_ind, IND_NB_AABBS,   si_u.wgFE);
+        setIndirectSlot(&si_ind, IND_NB_VTEE,    wgVt + wgEe);
+    } else {
+        atomicStore(&si_meta[M_OUTER_RAN], 0u);
+        atomicStore(&si_meta[M_NB_RAN], 0u);
+        setIndirectSlot(&si_ind, IND_HASH_PREP,  0u);
+        setIndirectSlot(&si_ind, IND_HASH_PRIM,  0u);
+        setIndirectSlot(&si_ind, IND_PREFIX_2,   0u);
+        setIndirectSlot(&si_ind, IND_QUERY_VTEE, 0u);
+        setIndirectSlot(&si_ind, IND_NB_PREP,    0u);
+        setIndirectSlot(&si_ind, IND_NB_AABBS,   0u);
+        setIndirectSlot(&si_ind, IND_NB_VTEE,    0u);
     }
-    let wgSVq = (si_u.surfV + 1u) >> 1u;
-    let wgEq  = (si_u.E + 1u) >> 1u;
-    setIndirectSlot(&si_ind, IND_HASH_PREP,  select(0u, si_u.wgFE + si_u.wgV, need));
-    setIndirectSlot(&si_ind, IND_HASH_PRIM,  select(0u, si_u.wgFE, need));
-    setIndirectSlot(&si_ind, IND_PREFIX_2,   select(0u, 2u, need));
-    setIndirectSlot(&si_ind, IND_QUERY_VTEE, select(0u, wgSVq + wgEq, need));
-    setIndirectSlot(&si_ind, IND_HASH_1,     select(0u, 1u, need));
 }
 
 // =========================================================================
@@ -750,20 +999,40 @@ fn bp_set_outer_indirect() {
 @group(0) @binding(4) var<storage, read_write> h_hash: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> h_ref: array<f32>;
 @group(0) @binding(6) var<storage, read_write> h_meta: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read> h_stepAux: array<f32>;
 
 var<workgroup> h_maxSmem: array<f32, 64>;
+var<workgroup> h_loSmem: array<vec3<f32>, 64>;
+var<workgroup> h_hiSmem: array<vec3<f32>, 64>;
 var<workgroup> h_scanSmem: array<u32, 256>;
 
-// Pass 1: Fused outerRef copy + unsorted face & edge centers/AABBs + max extent (1 dispatch!)
-@compute @workgroup_size(64)
-fn bp_hash_prep(
-    @builtin(local_invocation_id) lid_v: vec3<u32>,
-    @builtin(workgroup_id) wgid: vec3<u32>
-) {
+// Narrowband sub-radius heuristics shared by outer-hash prep and inner-only narrowband prep.
+// Floor of 1.8 mm (clamped to rOut) avoids single-vertex L-BFGS clipping spikes while keeping narrowband tight.
+fn computeSubRadiusBuild(predMove: f32, optMove: f32, velMove: f32, rOut: f32) -> f32 {
+    let minR = min(0.0018, rOut);
+    // Boost rSub from velocity only when Pass 1 was ball-clamped (velMove > 1.8 * predMove) so
+    // resting/normal folds stay tight while fast drag / free-fall opens up immediately for Pass 2.
+    let clippedVel = select(0.0, 1.05 * velMove, velMove > 1.8 * predMove);
+    let dispR = max(max(2.2 * optMove, 1.5 * predMove), clippedVel) + 0.0005;
+    return clamp(dispR, minR, rOut);
+}
+
+fn computeSubRadiusExpand(moved: f32, oldSubR: f32, rOut: f32) -> f32 {
+    var r = min(oldSubR, rOut);
+    if (moved >= r * 0.70) {
+        r = min(rOut, max(r * 3.0, moved * 2.2 + 0.0010));
+    }
+    return r;
+}
+
+// Pass 1: Fused outerRef copy + unsorted face & edge centers/AABBs + per-axis max extent & mesh AABB
+fn bp_hash_prep_impl(lid_v: vec3<u32>, wgid: vec3<u32>, isMidStep: bool) {
     let lid = lid_v.x;
     let wgF = h_u.wgF;
     let wgFE = h_u.wgFE;
     var ext = 0.0;
+    var vLo = vec3<f32>(1.0e30);
+    var vHi = vec3<f32>(0.0);
 
     if (wgid.x < wgF) {
         let f = wgid.x * 64u + lid;
@@ -779,7 +1048,8 @@ fn bp_hash_prep(
             h_prim[o + 0u] = ctr.x; h_prim[o + 1u] = ctr.y; h_prim[o + 2u] = ctr.z;
             h_prim[o + 3u] = lo.x;  h_prim[o + 4u] = lo.y;  h_prim[o + 5u] = lo.z;
             h_prim[o + 6u] = hi.x;  h_prim[o + 7u] = hi.y;  h_prim[o + 8u] = hi.z;
-            ext = maxComp3(hi - lo);
+            vHi = hi - lo;
+            ext = maxComp3(vHi);
         }
     } else if (wgid.x < wgFE) {
         let e = (wgid.x - wgF) * 64u + lid;
@@ -794,31 +1064,118 @@ fn bp_hash_prep(
             h_prim[o + 0u] = ctr.x; h_prim[o + 1u] = ctr.y; h_prim[o + 2u] = ctr.z;
             h_prim[o + 3u] = lo.x;  h_prim[o + 4u] = lo.y;  h_prim[o + 5u] = lo.z;
             h_prim[o + 6u] = hi.x;  h_prim[o + 7u] = hi.y;  h_prim[o + 8u] = hi.z;
-            ext = maxComp3(hi - lo);
+            vHi = hi - lo;
+            ext = maxComp3(vHi);
         }
     } else {
+        vHi = vec3<f32>(-1.0e30);
         let v = (wgid.x - wgFE) * 64u + lid;
         let V = h_u.V;
         if (v < V) {
             let x = ldV3_ro(&h_x, v);
+            vLo = x;
+            vHi = x;
+            let capBits = atomicLoad(&h_meta[M_ADAPT_CAP]);
+            let capR = select(bitcast<f32>(capBits), h_u.maxOuterR, capBits == 0u);
+            let calmR = min(h_u.calmOuterR, capR);
+            let dOff = 5u * V + v * 12u;
+            let cur = vec3<f32>(h_stepAux[dOff + 0u], h_stepAux[dOff + 1u], h_stepAux[dOff + 2u]);
+            let inrt = vec3<f32>(h_stepAux[dOff + 3u], h_stepAux[dOff + 4u], h_stepAux[dOff + 5u]);
+            // WHY: 8 substeps (~27 ms at dt=1/300) + 1.5 mm floor grows moving regions in unison so they
+            // amortize outer rebuilds instead of staggering; 0.90 decay / 0.85->2x hysteresis avoids thrashing.
+            let stepMove = max(length(x - cur), length(inrt - cur));
+            let velR = 8.0 * stepMove + 0.0015;
+            var newOutR = clamp(velR, calmR, capR);
+            if (atomicLoad(&h_meta[M_OUTER_VALID]) != 0u) {
+                let prevMove = length(x - ldV3_rw(&h_ref, v));
+                let oldOutR = h_ref[13u * V + v];
+                var r = max(velR, oldOutR * 0.90);
+                if (prevMove >= 0.85 * oldOutR) {
+                    r = max(r, oldOutR * 2.0);
+                }
+                newOutR = clamp(r, calmR, capR);
+            }
             stV3(&h_ref, v, x);
             stV3(&h_ref, V + v, x);
+            h_ref[13u * V + v] = newOutR;
+            // Update narrowband subRef & rSub directly so outer query emits grad/dat in one pass;
+            // preserve expand semantics and prevPostPred (ref[3V..]) on mid-step outer rebuilds.
+            let useExpand = isMidStep && (atomicLoad(&h_meta[M_NB_VALID]) != 0u);
+            if (useExpand) {
+                let moved = length(x - ldV3_rw(&h_ref, 2u * V + v));
+                h_ref[12u * V + v] = computeSubRadiusExpand(moved, h_ref[12u * V + v], newOutR);
+                stV3(&h_ref, 2u * V + v, x);
+            } else {
+                let usePrev = atomicLoad(&h_meta[M_HAS_PREV]) != 0u;
+                let predMove = length(x - cur);
+                let velMove = length(inrt - cur);
+                let optMove = select(0.0, length(cur - ldV3_rw(&h_ref, 3u * V + v)), usePrev);
+                h_ref[12u * V + v] = computeSubRadiusBuild(predMove, optMove, velMove, newOutR);
+                stV3(&h_ref, 2u * V + v, x);
+                stV3(&h_ref, 3u * V + v, x);
+            }
+            ext = newOutR;
         }
     }
 
     h_maxSmem[lid] = ext;
+    h_loSmem[lid] = vLo;
+    h_hiSmem[lid] = vHi;
     workgroupBarrier();
     for (var k = 32u; k > 0u; k >>= 1u) {
-        if (lid < k) { h_maxSmem[lid] = max(h_maxSmem[lid], h_maxSmem[lid + k]); }
+        if (lid < k) {
+            h_maxSmem[lid] = max(h_maxSmem[lid], h_maxSmem[lid + k]);
+            h_loSmem[lid] = min(h_loSmem[lid], h_loSmem[lid + k]);
+            h_hiSmem[lid] = max(h_hiSmem[lid], h_hiSmem[lid + k]);
+        }
         workgroupBarrier();
     }
-    if (lid == 0u && h_maxSmem[0] > 0.0 && wgid.x < wgFE) {
-        let slot = select(M_MAX_EXT_E, M_MAX_EXT_F, wgid.x < wgF);
-        atomicMax(&h_meta[slot], f2o(h_maxSmem[0]));
+    if (lid == 0u) {
+        if (wgid.x < wgF) {
+            if (h_maxSmem[0] > 0.0) {
+                atomicMax(&h_meta[M_MAX_EXT_F], f2o(h_maxSmem[0]));
+                atomicMax(&h_meta[M_MAX_EXT_F_X], bitcast<u32>(h_hiSmem[0].x));
+                atomicMax(&h_meta[M_MAX_EXT_F_Y], bitcast<u32>(h_hiSmem[0].y));
+                atomicMax(&h_meta[M_MAX_EXT_F_Z], bitcast<u32>(h_hiSmem[0].z));
+            }
+        } else if (wgid.x < wgFE) {
+            if (h_maxSmem[0] > 0.0) {
+                atomicMax(&h_meta[M_MAX_EXT_E], f2o(h_maxSmem[0]));
+                atomicMax(&h_meta[M_MAX_EXT_E_X], bitcast<u32>(h_hiSmem[0].x));
+                atomicMax(&h_meta[M_MAX_EXT_E_Y], bitcast<u32>(h_hiSmem[0].y));
+                atomicMax(&h_meta[M_MAX_EXT_E_Z], bitcast<u32>(h_hiSmem[0].z));
+            }
+        } else {
+            if (h_maxSmem[0] > 0.0) {
+                atomicMax(&h_meta[M_MAX_OUTER_R], f2o(h_maxSmem[0]));
+                atomicMin(&h_meta[M_MESH_LO_X], f2o(h_loSmem[0].x));
+                atomicMin(&h_meta[M_MESH_LO_Y], f2o(h_loSmem[0].y));
+                atomicMin(&h_meta[M_MESH_LO_Z], f2o(h_loSmem[0].z));
+                atomicMax(&h_meta[M_MESH_HI_X], f2o(h_hiSmem[0].x));
+                atomicMax(&h_meta[M_MESH_HI_Y], f2o(h_hiSmem[0].y));
+                atomicMax(&h_meta[M_MESH_HI_Z], f2o(h_hiSmem[0].z));
+            }
+        }
     }
 }
 
-// Pass 2: Compute 16^3 hash keys & increment histograms (faces + edges in 1 dispatch!)
+@compute @workgroup_size(64)
+fn bp_hash_prep_build(
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+    @builtin(workgroup_id) wgid: vec3<u32>
+) {
+    bp_hash_prep_impl(lid_v, wgid, false);
+}
+
+@compute @workgroup_size(64)
+fn bp_hash_prep_expand(
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+    @builtin(workgroup_id) wgid: vec3<u32>
+) {
+    bp_hash_prep_impl(lid_v, wgid, true);
+}
+
+// Pass 2: Compute 32x16x32 tight non-wrapping hash keys & increment face/edge histograms
 @compute @workgroup_size(64)
 fn bp_hash_keys_hist(
     @builtin(local_invocation_id) lid_v: vec3<u32>,
@@ -826,11 +1183,35 @@ fn bp_hash_keys_hist(
 ) {
     let lid = lid_v.x;
     let wgF = h_u.wgF;
+    let meshLo = vec3<f32>(
+        o2f(atomicLoad(&h_meta[M_MESH_LO_X])),
+        o2f(atomicLoad(&h_meta[M_MESH_LO_Y])),
+        o2f(atomicLoad(&h_meta[M_MESH_LO_Z])),
+    );
+    let meshHi = vec3<f32>(
+        o2f(atomicLoad(&h_meta[M_MESH_HI_X])),
+        o2f(atomicLoad(&h_meta[M_MESH_HI_Y])),
+        o2f(atomicLoad(&h_meta[M_MESH_HI_Z])),
+    );
+    let span = max(meshHi - meshLo, vec3<f32>(0.0));
+    // Guarantee zero hash wrap-around on all 3 axes (span < (30, 14, 30) cells)
+    let noWrapCell = max(span.x / 30.0, max(span.y / 14.0, span.z / 30.0)) * 1.001 + 1.0e-5;
+    let calmQ = 2.0 * h_u.calmOuterR + h_u.clothRadius;
+
     if (wgid.x < wgF) {
         let f = wgid.x * 64u + lid;
         let ext = o2f(atomicLoad(&h_meta[M_MAX_EXT_F]));
-        let invCell = 1.0 / ((h_u.queryRadius + 0.5 * ext) * 1.001 + 1.0e-6);
-        if (f == 0u) { atomicStore(&h_meta[M_INV_CELL_F], bitcast<u32>(invCell)); }
+        let cell = max(max(calmQ + 0.30 * ext, noWrapCell), 0.004);
+        let invCell = 1.0 / cell;
+        if (f == 0u) {
+            atomicStore(&h_meta[M_INV_CELL_F], bitcast<u32>(invCell));
+            atomicStore(&h_meta[M_CELL_F_MIN_X], bitcast<u32>(i32(floor(meshLo.x * invCell))));
+            atomicStore(&h_meta[M_CELL_F_MIN_Y], bitcast<u32>(i32(floor(meshLo.y * invCell))));
+            atomicStore(&h_meta[M_CELL_F_MIN_Z], bitcast<u32>(i32(floor(meshLo.z * invCell))));
+            atomicStore(&h_meta[M_CELL_F_MAX_X], bitcast<u32>(i32(floor(meshHi.x * invCell))));
+            atomicStore(&h_meta[M_CELL_F_MAX_Y], bitcast<u32>(i32(floor(meshHi.y * invCell))));
+            atomicStore(&h_meta[M_CELL_F_MAX_Z], bitcast<u32>(i32(floor(meshHi.z * invCell))));
+        }
         if (f >= h_u.F) { return; }
         let o = f * 10u;
         let ctr = vec3<f32>(h_prim[o], h_prim[o + 1u], h_prim[o + 2u]);
@@ -840,8 +1221,17 @@ fn bp_hash_keys_hist(
     } else {
         let e = (wgid.x - wgF) * 64u + lid;
         let ext = o2f(atomicLoad(&h_meta[M_MAX_EXT_E]));
-        let invCell = 1.0 / ((h_u.queryRadius + ext) * 1.001 + 1.0e-6);
-        if (e == 0u) { atomicStore(&h_meta[M_INV_CELL_E], bitcast<u32>(invCell)); }
+        let cell = max(max(calmQ + 0.30 * ext, noWrapCell), 0.004);
+        let invCell = 1.0 / cell;
+        if (e == 0u) {
+            atomicStore(&h_meta[M_INV_CELL_E], bitcast<u32>(invCell));
+            atomicStore(&h_meta[M_CELL_E_MIN_X], bitcast<u32>(i32(floor(meshLo.x * invCell))));
+            atomicStore(&h_meta[M_CELL_E_MIN_Y], bitcast<u32>(i32(floor(meshLo.y * invCell))));
+            atomicStore(&h_meta[M_CELL_E_MIN_Z], bitcast<u32>(i32(floor(meshLo.z * invCell))));
+            atomicStore(&h_meta[M_CELL_E_MAX_X], bitcast<u32>(i32(floor(meshHi.x * invCell))));
+            atomicStore(&h_meta[M_CELL_E_MAX_Y], bitcast<u32>(i32(floor(meshHi.y * invCell))));
+            atomicStore(&h_meta[M_CELL_E_MAX_Z], bitcast<u32>(i32(floor(meshHi.z * invCell))));
+        }
         if (e >= h_u.E) { return; }
         let o = h_u.offUnsortedE + e * 10u;
         let ctr = vec3<f32>(h_prim[o], h_prim[o + 1u], h_prim[o + 2u]);
@@ -851,8 +1241,9 @@ fn bp_hash_keys_hist(
     }
 }
 
-// Pass 3: SINGLE-DISPATCH 16^3 prefix sum (2 workgroups x 256 threads: wg 0 = faces, wg 1 = edges!)
-// Each thread scans 16 cells, does 256-wide scan in 1 KB smem, writes offsets+cursors, zeroes counts!
+// Pass 3: SINGLE-DISPATCH 32x16x32 prefix sum (2 WGs x 256 threads, non-atomic vec4<u32>!)
+@group(0) @binding(0) var<storage, read_write> pf_hash: array<vec4<u32>>;
+
 @compute @workgroup_size(256)
 fn bp_hash_prefix_fused(
     @builtin(workgroup_id) wgid: vec3<u32>,
@@ -860,17 +1251,17 @@ fn bp_hash_prefix_fused(
 ) {
     let lid = lid_v.x;
     let isEdge = wgid.x >= 1u;
-    let cntBase = select(H_F_COUNTS, H_E_COUNTS, isEdge);
-    let offBase = select(H_F_OFFSETS, H_E_OFFSETS, isEdge);
-    let curBase = select(H_F_CURSORS, H_E_CURSORS, isEdge);
+    let cntBase = select(0u,     4096u,  isEdge);
+    let offBase = select(8192u,  12289u, isEdge);
+    let curBase = select(16386u, 20482u, isEdge);
 
-    let base = lid * 16u;
-    var loc: array<u32, 16>;
+    let vBase = lid * 16u;
+    var cs: array<vec4<u32>, 16>;
     var sum = 0u;
-    for (var k = 0u; k < 16u; k = k + 1u) {
-        let c = atomicLoad(&h_hash[cntBase + base + k]);
-        loc[k] = c;
-        sum += c;
+    for (var t = 0u; t < 16u; t = t + 1u) {
+        let c = pf_hash[cntBase + vBase + t];
+        cs[t] = c;
+        sum += c.x + c.y + c.z + c.w;
     }
 
     h_scanSmem[lid] = sum;
@@ -882,20 +1273,24 @@ fn bp_hash_prefix_fused(
         workgroupBarrier();
     }
 
-    var run = h_scanSmem[lid] - sum;
-    for (var k = 0u; k < 16u; k = k + 1u) {
-        let idx = base + k;
-        atomicStore(&h_hash[offBase + idx], run);
-        atomicStore(&h_hash[curBase + idx], run);
-        atomicStore(&h_hash[cntBase + idx], 0u);
-        run += loc[k];
+    var r = h_scanSmem[lid] - sum;
+    for (var t = 0u; t < 16u; t = t + 1u) {
+        let c = cs[t];
+        let o = vec4<u32>(r, r + c.x, r + c.x + c.y, r + c.x + c.y + c.z);
+        let s = c.x + c.y + c.z + c.w;
+        r += s;
+        pf_hash[offBase + vBase + t] = o;
+        pf_hash[curBase + vBase + t] = o;
+        if (s != 0u) {
+            pf_hash[cntBase + vBase + t] = vec4<u32>(0u);
+        }
     }
     if (lid == 255u) {
-        atomicStore(&h_hash[offBase + HASH_CELLS], run);
+        pf_hash[offBase + 4096u] = vec4<u32>(r, 0u, 0u, 0u);
     }
 }
 
-// Pass 4: Scatter sorted faces & edges into packed contiguous structs (1 dispatch!)
+// Pass 4: Scatter sorted faces & edges into HOT 16B f16 AABB+radius stream + compact cold payload
 @compute @workgroup_size(64)
 fn bp_hash_scatter(
     @builtin(local_invocation_id) lid_v: vec3<u32>,
@@ -903,6 +1298,10 @@ fn bp_hash_scatter(
 ) {
     let lid = lid_v.x;
     let wgF = h_u.wgF;
+    let rSubBase = 12u * h_u.V;
+    let rOutBase = 13u * h_u.V;
+    let offHotF = h_u.offUnsortedE + h_u.E * 10u;
+    let offHotE = offHotF + h_u.F * 4u;
     if (wgid.x < wgF) {
         let f = wgid.x * 64u + lid;
         if (f >= h_u.F) { return; }
@@ -912,17 +1311,27 @@ fn bp_hash_scatter(
         let fo = h_u.offFaces + f * 3u;
         let v0 = h_filt[fo]; let v1 = h_filt[fo + 1u]; let v2 = h_filt[fo + 2u];
         let p0 = ldV3_ro(&h_x, v0); let p1 = ldV3_ro(&h_x, v1); let p2 = ldV3_ro(&h_x, v2);
-        let so = h_u.offSortedF + dst * 20u;
+        let lo = vec3<f32>(h_prim[uo + 3u], h_prim[uo + 4u], h_prim[uo + 5u]);
+        let hi = vec3<f32>(h_prim[uo + 6u], h_prim[uo + 7u], h_prim[uo + 8u]);
+        // Conservative f16 AABB padding (1 ULP at |x| is < 0.001*|x|, pad by 0.002*|x| + 1e-4)
+        let loP = lo - max(abs(lo) * 0.002, vec3<f32>(1.0e-4));
+        let hiP = hi + max(abs(hi) * 0.002, vec3<f32>(1.0e-4));
+        let rOutF = max(h_ref[rOutBase + v0], max(h_ref[rOutBase + v1], h_ref[rOutBase + v2]));
+        let rSubF = max(h_ref[rSubBase + v0], max(h_ref[rSubBase + v1], h_ref[rSubBase + v2]));
+        let rPack = pack2x16float(vec2<f32>(rOutF * 1.002 + 1.0e-5, rSubF * 1.002 + 1.0e-5));
+        let ho = offHotF + dst * 4u;
+        h_prim[ho + 0u] = bitcast<f32>(pack2x16float(vec2<f32>(loP.x, loP.y)));
+        h_prim[ho + 1u] = bitcast<f32>(pack2x16float(vec2<f32>(loP.z, hiP.x)));
+        h_prim[ho + 2u] = bitcast<f32>(pack2x16float(vec2<f32>(hiP.y, hiP.z)));
+        h_prim[ho + 3u] = bitcast<f32>(rPack);
+
+        let so = h_u.offSortedF + dst * 12u;
         h_prim[so + 0u]  = p0.x; h_prim[so + 1u]  = p0.y; h_prim[so + 2u]  = p0.z;
         h_prim[so + 3u]  = p1.x; h_prim[so + 4u]  = p1.y; h_prim[so + 5u]  = p1.z;
         h_prim[so + 6u]  = p2.x; h_prim[so + 7u]  = p2.y; h_prim[so + 8u]  = p2.z;
-        h_prim[so + 9u]  = h_prim[uo + 3u]; h_prim[so + 10u] = h_prim[uo + 4u]; h_prim[so + 11u] = h_prim[uo + 5u];
-        h_prim[so + 12u] = h_prim[uo + 6u]; h_prim[so + 13u] = h_prim[uo + 7u]; h_prim[so + 14u] = h_prim[uo + 8u];
-        h_prim[so + 15u] = bitcast<f32>(v0);
-        h_prim[so + 16u] = bitcast<f32>(v1);
-        h_prim[so + 17u] = bitcast<f32>(v2);
-        h_prim[so + 18u] = bitcast<f32>(f);
-        h_prim[so + 19u] = 0.0;
+        h_prim[so + 9u]  = bitcast<f32>(v0 | (v1 << 16u));
+        h_prim[so + 10u] = bitcast<f32>(v2);
+        h_prim[so + 11u] = bitcast<f32>(f);
     } else {
         let e = (wgid.x - wgF) * 64u + lid;
         if (e >= h_u.E) { return; }
@@ -932,20 +1341,29 @@ fn bp_hash_scatter(
         let eo = h_u.offEdges + e * 2u;
         let v0 = h_filt[eo]; let v1 = h_filt[eo + 1u];
         let p0 = ldV3_ro(&h_x, v0); let p1 = ldV3_ro(&h_x, v1);
-        let so = h_u.offSortedE + dst * 16u;
-        h_prim[so + 0u]  = p0.x; h_prim[so + 1u]  = p0.y; h_prim[so + 2u]  = p0.z;
-        h_prim[so + 3u]  = p1.x; h_prim[so + 4u]  = p1.y; h_prim[so + 5u]  = p1.z;
-        h_prim[so + 6u]  = h_prim[uo + 3u]; h_prim[so + 7u]  = h_prim[uo + 4u]; h_prim[so + 8u]  = h_prim[uo + 5u];
-        h_prim[so + 9u]  = h_prim[uo + 6u]; h_prim[so + 10u] = h_prim[uo + 7u]; h_prim[so + 11u] = h_prim[uo + 8u];
-        h_prim[so + 12u] = bitcast<f32>(v0);
-        h_prim[so + 13u] = bitcast<f32>(v1);
-        h_prim[so + 14u] = bitcast<f32>(e);
-        h_prim[so + 15u] = bitcast<f32>(key);
+        let lo = vec3<f32>(h_prim[uo + 3u], h_prim[uo + 4u], h_prim[uo + 5u]);
+        let hi = vec3<f32>(h_prim[uo + 6u], h_prim[uo + 7u], h_prim[uo + 8u]);
+        let loP = lo - max(abs(lo) * 0.002, vec3<f32>(1.0e-4));
+        let hiP = hi + max(abs(hi) * 0.002, vec3<f32>(1.0e-4));
+        let rOutE = max(h_ref[rOutBase + v0], h_ref[rOutBase + v1]);
+        let rSubE = max(h_ref[rSubBase + v0], h_ref[rSubBase + v1]);
+        let rPack = pack2x16float(vec2<f32>(rOutE * 1.002 + 1.0e-5, rSubE * 1.002 + 1.0e-5));
+        let ho = offHotE + dst * 4u;
+        h_prim[ho + 0u] = bitcast<f32>(pack2x16float(vec2<f32>(loP.x, loP.y)));
+        h_prim[ho + 1u] = bitcast<f32>(pack2x16float(vec2<f32>(loP.z, hiP.x)));
+        h_prim[ho + 2u] = bitcast<f32>(pack2x16float(vec2<f32>(hiP.y, hiP.z)));
+        h_prim[ho + 3u] = bitcast<f32>(rPack);
+
+        let so = h_u.offSortedE + dst * 8u;
+        h_prim[so + 0u] = p0.x; h_prim[so + 1u] = p0.y; h_prim[so + 2u] = p0.z;
+        h_prim[so + 3u] = p1.x; h_prim[so + 4u] = p1.y; h_prim[so + 5u] = p1.z;
+        h_prim[so + 6u] = bitcast<f32>(v0 | (v1 << 16u));
+        h_prim[so + 7u] = bitcast<f32>(e);
     }
 }
 
 // =========================================================================
-// 3. Fused Spatial Hash Query (VT + Undirected EE in ONE dispatch! 6 storage bufs)
+// 3. Fused Spatial Hash Query (8 lanes/query, X-span, 16B hot f16 AABB, 7 storage bufs)
 // =========================================================================
 
 @group(0) @binding(0) var<uniform> q_u: BpUniforms;
@@ -955,136 +1373,262 @@ fn bp_hash_scatter(
 @group(0) @binding(4) var<storage, read> q_hash: array<u32>;
 @group(0) @binding(5) var<storage, read_write> q_pairs: array<u32>;
 @group(0) @binding(6) var<storage, read_write> q_meta: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read> q_ref: array<f32>;
 
-// 1 warp (32 lanes) per query primitive (2 queries per 64-thread workgroup):
-// 100% coalesced sorted-bucket reads & zero warp divergence (matches CUDA!)
+// Per-thread bank-conflict-free SRAM buffers (stride 64) to batch outer/grad/dat global atomics!
+// outer pairs packed into 1 u32 (v|(fid<<16) or ea|(eb<<16)) -> 16 slots/thread fits in 4 KB!
+var<workgroup> q_oBuf: array<u32, 1024>;     // 16 slots/thread (4 KB)
+var<workgroup> q_gBuf: array<vec2<u32>, 256>; // 4 slots/thread (2 KB)
+var<workgroup> q_dBuf: array<vec2<u32>, 256>; // 4 slots/thread (2 KB)
+
+fn q_flushOuter(lid: u32, n: u32, mSlot: u32, baseOff: u32, cap: u32) {
+    if (n == 0u) { return; }
+    let dst = atomicAdd(&q_meta[mSlot], n);
+    let lim = select(0u, min(n, cap - dst), dst < cap);
+    for (var k = 0u; k < lim; k = k + 1u) {
+        q_pairs[baseOff + dst + k] = q_oBuf[k * 64u + lid];
+    }
+}
+
+fn q_flushGrad(lid: u32, n: u32, mSlot: u32, baseOff: u32, cap: u32) {
+    if (n == 0u) { return; }
+    let dst = atomicAdd(&q_meta[mSlot], n);
+    let lim = select(0u, min(n, cap - dst), dst < cap);
+    for (var k = 0u; k < lim; k = k + 1u) {
+        let p = q_gBuf[k * 64u + lid];
+        let o = baseOff + (dst + k) * 2u;
+        q_pairs[o] = p.x;
+        q_pairs[o + 1u] = p.y;
+    }
+}
+
+fn q_flushDat(lid: u32, n: u32, mSlot: u32, baseOff: u32, cap: u32) {
+    if (n == 0u) { return; }
+    let dst = atomicAdd(&q_meta[mSlot], n);
+    let lim = select(0u, min(n, cap - dst), dst < cap);
+    for (var k = 0u; k < lim; k = k + 1u) {
+        let p = q_dBuf[k * 64u + lid];
+        let o = baseOff + (dst + k) * 2u;
+        q_pairs[o] = p.x;
+        q_pairs[o + 1u] = p.y;
+    }
+}
+
 @compute @workgroup_size(64)
 fn bp_hash_query_vtee(
     @builtin(local_invocation_id) lid_v: vec3<u32>,
     @builtin(workgroup_id) wgid: vec3<u32>
 ) {
     let lid = lid_v.x;
-    let lane = lid & 31u;
-    let sub = lid >> 5u;
-    let wgSVq = (q_u.surfV + 1u) >> 1u;
-    let r = q_u.queryRadius;
-    let r2 = r * r;
-    let r2a = (r + 1.0e-5) * (r + 1.0e-5);
+    let lane = lid & 7u;
+    let sub = lid >> 3u;
+    let wgSVq = (q_u.surfV + 7u) >> 3u;
+    let cRad = q_u.clothRadius;
+    let cPad = cRad + 1.0e-4;
+    let maxOutPad = o2f(atomicLoad(&q_meta[M_MAX_OUTER_R])) * 1.003 + 2.0e-4;
+    let offHotF = q_u.offUnsortedE + q_u.E * 10u;
+    let offHotE = offHotF + q_u.F * 4u;
 
     if (wgid.x < wgSVq) {
-        let idx = wgid.x * 2u + sub;
+        let idx = wgid.x * 8u + sub;
         if (idx >= q_u.surfV) { return; }
         let v = q_filt[q_u.offSurfVerts + idx];
         let pv = ldV3_ro(&q_x, v);
-        let invCell = bitcast<f32>(atomicLoad(&q_meta[M_INV_CELL_F]));
-        let cx = i32(floor(pv.x * invCell)) & HASH_MASK;
-        let cy = i32(floor(pv.y * invCell)) & HASH_MASK;
-        let cz = i32(floor(pv.z * invCell)) & HASH_MASK;
-        let sx = (cx - 1) & HASH_MASK;
-        let nspan = select(2, 1, sx <= 13);
-        let sxHi0 = min(sx + 3, 16);
-        let sxHi1 = sx + 3 - 16;
-        let cap = q_u.maxOuterVt;
+        let rSubV = q_ref[12u * q_u.V + v] + 1.0e-4;
+        let rOutV = q_ref[13u * q_u.V + v] + cPad;
+        let filtLo = q_filt[q_u.offVtFiltOff + v];
+        let filtHi = q_filt[q_u.offVtFiltOff + v + 1u];
+        let hasFilt = filtLo < filtHi;
 
-        for (var dz = -1; dz <= 1; dz = dz + 1) {
-            let zbase = u32((cz + dz) & HASH_MASK) << 8u;
-            for (var dy = -1; dy <= 1; dy = dy + 1) {
-                let base = zbase | (u32((cy + dy) & HASH_MASK) << 4u);
-                for (var sp = 0; sp < nspan; sp = sp + 1) {
-                    let loIdx = select(base, base + u32(sx), sp == 0);
-                    let hiIdx = select(base + u32(sxHi1), base + u32(sxHi0), sp == 0);
-                    let lo = q_hash[H_F_OFFSETS + loIdx];
-                    let hi = q_hash[H_F_OFFSETS + hiIdx];
-                    for (var row = lo + lane; row < hi; row = row + 32u) {
-                        let so = q_u.offSortedF + row * 20u;
-                        let flo = vec3<f32>(q_prim[so + 9u],  q_prim[so + 10u], q_prim[so + 11u]);
-                        let fhi = vec3<f32>(q_prim[so + 12u], q_prim[so + 13u], q_prim[so + 14u]);
+        let invCell = bitcast<f32>(atomicLoad(&q_meta[M_INV_CELL_F]));
+        let extF = vec3<f32>(
+            bitcast<f32>(atomicLoad(&q_meta[M_MAX_EXT_F_X])),
+            bitcast<f32>(atomicLoad(&q_meta[M_MAX_EXT_F_Y])),
+            bitcast<f32>(atomicLoad(&q_meta[M_MAX_EXT_F_Z])),
+        );
+        let reach = 0.5 * extF + vec3<f32>(rOutV + maxOutPad);
+        let minCx = max(i32(floor((pv.x - reach.x) * invCell)), bitcast<i32>(atomicLoad(&q_meta[M_CELL_F_MIN_X])));
+        let maxCx = min(i32(floor((pv.x + reach.x) * invCell)), bitcast<i32>(atomicLoad(&q_meta[M_CELL_F_MAX_X])));
+        let minCy = max(i32(floor((pv.y - reach.y) * invCell)), bitcast<i32>(atomicLoad(&q_meta[M_CELL_F_MIN_Y])));
+        let maxCy = min(i32(floor((pv.y + reach.y) * invCell)), bitcast<i32>(atomicLoad(&q_meta[M_CELL_F_MAX_Y])));
+        let minCz = max(i32(floor((pv.z - reach.z) * invCell)), bitcast<i32>(atomicLoad(&q_meta[M_CELL_F_MIN_Z])));
+        let maxCz = min(i32(floor((pv.z + reach.z) * invCell)), bitcast<i32>(atomicLoad(&q_meta[M_CELL_F_MAX_Z])));
+        if (minCx > maxCx || minCy > maxCy || minCz > maxCz) { return; }
+
+        let x0 = minCx & HASH_X_MASK;
+        let x1 = maxCx & HASH_X_MASK;
+        let nsp = select(2, 1, x0 <= x1);
+        let capO = q_u.maxOuterVt;
+        let capS = q_u.maxSubVt;
+        var nO = 0u;
+        var nG = 0u;
+        var nD = 0u;
+
+        for (var qz = minCz; qz <= maxCz; qz = qz + 1) {
+            let zbase = u32(qz & HASH_Z_MASK) << 9u;
+            for (var qy = minCy; qy <= maxCy; qy = qy + 1) {
+                let yzbase = zbase | (u32(qy & HASH_Y_MASK) << 5u);
+                for (var sp = 0; sp < nsp; sp = sp + 1) {
+                    let lo = q_hash[H_F_OFFSETS + yzbase + u32(select(0, x0, sp == 0))];
+                    let hi = q_hash[H_F_OFFSETS + yzbase + u32(select(x1 + 1, select(32, x1 + 1, x0 <= x1), sp == 0))];
+                    for (var row = lo + lane; row < hi; row = row + 8u) {
+                        let ho = offHotF + row * 4u;
+                        let h0 = unpack2x16float(bitcast<u32>(q_prim[ho + 0u]));
+                        let h1 = unpack2x16float(bitcast<u32>(q_prim[ho + 1u]));
+                        let h2 = unpack2x16float(bitcast<u32>(q_prim[ho + 2u]));
+                        let rF = unpack2x16float(bitcast<u32>(q_prim[ho + 3u]));
+                        let rPair = rOutV + rF.x;
+                        let r2 = rPair * rPair;
+                        let r2a = (rPair + 1.0e-5) * (rPair + 1.0e-5);
+                        let flo = vec3<f32>(h0.x, h0.y, h1.x);
+                        let fhi = vec3<f32>(h1.y, h2.x, h2.y);
                         if (aabbPointDistSq(flo, fhi, pv) >= r2a) { continue; }
-                        let fv0 = bitcast<u32>(q_prim[so + 15u]);
-                        let fv1 = bitcast<u32>(q_prim[so + 16u]);
-                        let fv2 = bitcast<u32>(q_prim[so + 17u]);
+                        let so = q_u.offSortedF + row * 12u;
+                        let v01 = bitcast<u32>(q_prim[so + 9u]);
+                        let fv0 = v01 & 0xFFFFu;
+                        let fv1 = v01 >> 16u;
+                        let fv2 = bitcast<u32>(q_prim[so + 10u]);
                         if (v == fv0 || v == fv1 || v == fv2) { continue; }
-                        let fid = bitcast<u32>(q_prim[so + 18u]);
-                        if (csrContains(&q_filt, q_u.offVtFiltOff, q_u.offVtFiltTgt, v, fid)) { continue; }
+                        let fid = bitcast<u32>(q_prim[so + 11u]);
+                        if (hasFilt && csrContains(&q_filt, q_u.offVtFiltOff, q_u.offVtFiltTgt, v, fid)) { continue; }
                         let a = vec3<f32>(q_prim[so + 0u], q_prim[so + 1u], q_prim[so + 2u]);
                         let b = vec3<f32>(q_prim[so + 3u], q_prim[so + 4u], q_prim[so + 5u]);
                         let c = vec3<f32>(q_prim[so + 6u], q_prim[so + 7u], q_prim[so + 8u]);
-                        if (triDistSq(pv, a, b, c) < r2) {
-                            let dst = atomicAdd(&q_meta[M_OUTER_VT], 1u);
-                            if (dst < cap) {
-                                q_pairs[dst * 2u] = v;
-                                q_pairs[dst * 2u + 1u] = fid;
+                        let d2 = triDistSq(pv, a, b, c);
+                        if (d2 < r2) {
+                            q_oBuf[nO * 64u + lid] = v | (fid << 16u);
+                            nO += 1u;
+                            if (nO == 16u) { q_flushOuter(lid, 16u, M_OUTER_VT, 0u, capO); nO = 0u; }
+                            let mDat = rSubV + rF.y;
+                            let mGrad = mDat + cRad;
+                            if (d2 <= mGrad * mGrad) {
+                                let pk = vec2<u32>(v | (fv0 << 16u), fv1 | (fv2 << 16u));
+                                q_gBuf[nG * 64u + lid] = pk;
+                                nG += 1u;
+                                if (nG == 4u) { q_flushGrad(lid, 4u, M_GRAD_VT, q_u.offGradVt, capS); nG = 0u; }
+                                if (d2 <= mDat * mDat) {
+                                    q_dBuf[nD * 64u + lid] = pk;
+                                    nD += 1u;
+                                    if (nD == 4u) { q_flushDat(lid, 4u, M_DAT_VT, q_u.offDatVt, capS); nD = 0u; }
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        q_flushOuter(lid, nO, M_OUTER_VT, 0u, capO);
+        q_flushGrad(lid, nG, M_GRAD_VT, q_u.offGradVt, capS);
+        q_flushDat(lid, nD, M_DAT_VT, q_u.offDatVt, capS);
     } else {
-        let row = (wgid.x - wgSVq) * 2u + sub;
+        let row = (wgid.x - wgSVq) * 8u + sub;
         if (row >= q_u.E) { return; }
-        let soA = q_u.offSortedE + row * 16u;
+        let hoA = offHotE + row * 4u;
+        let ah0 = unpack2x16float(bitcast<u32>(q_prim[hoA + 0u]));
+        let ah1 = unpack2x16float(bitcast<u32>(q_prim[hoA + 1u]));
+        let ah2 = unpack2x16float(bitcast<u32>(q_prim[hoA + 2u]));
+        let rA  = unpack2x16float(bitcast<u32>(q_prim[hoA + 3u]));
+        let alo = vec3<f32>(ah0.x, ah0.y, ah1.x);
+        let ahi = vec3<f32>(ah1.y, ah2.x, ah2.y);
+        let soA = q_u.offSortedE + row * 8u;
         let pa0 = vec3<f32>(q_prim[soA + 0u], q_prim[soA + 1u], q_prim[soA + 2u]);
         let pa1 = vec3<f32>(q_prim[soA + 3u], q_prim[soA + 4u], q_prim[soA + 5u]);
-        let alo = vec3<f32>(q_prim[soA + 6u], q_prim[soA + 7u], q_prim[soA + 8u]);
-        let ahi = vec3<f32>(q_prim[soA + 9u], q_prim[soA + 10u], q_prim[soA + 11u]);
-        let a0 = bitcast<u32>(q_prim[soA + 12u]);
-        let a1 = bitcast<u32>(q_prim[soA + 13u]);
-        let src = bitcast<u32>(q_prim[soA + 14u]);
-        let key = bitcast<u32>(q_prim[soA + 15u]);
+        let a01 = bitcast<u32>(q_prim[soA + 6u]);
+        let a0 = a01 & 0xFFFFu;
+        let a1 = a01 >> 16u;
+        let src = bitcast<u32>(q_prim[soA + 7u]);
+        let rOutA = rA.x + cPad;
+        let rSubA = rA.y + 1.0e-4;
+        let hasEeFilt = q_filt[q_u.offEeFiltOff + q_u.E] != 0u;
 
-        let cx = i32(key & 15u);
-        let cy = i32((key >> 4u) & 15u);
-        let cz = i32((key >> 8u) & 15u);
-        let sx = (cx - 1) & HASH_MASK;
-        let nspan = select(2, 1, sx <= 13);
-        let sxHi0 = min(sx + 3, 16);
-        let sxHi1 = sx + 3 - 16;
-        let cap = q_u.maxOuterEe;
+        let invCell = bitcast<f32>(atomicLoad(&q_meta[M_INV_CELL_E]));
+        let extE = vec3<f32>(
+            bitcast<f32>(atomicLoad(&q_meta[M_MAX_EXT_E_X])),
+            bitcast<f32>(atomicLoad(&q_meta[M_MAX_EXT_E_Y])),
+            bitcast<f32>(atomicLoad(&q_meta[M_MAX_EXT_E_Z])),
+        );
+        let pad = 0.5 * extE + vec3<f32>(rOutA + maxOutPad);
+        let minCx = max(i32(floor((alo.x - pad.x) * invCell)), bitcast<i32>(atomicLoad(&q_meta[M_CELL_E_MIN_X])));
+        let maxCx = min(i32(floor((ahi.x + pad.x) * invCell)), bitcast<i32>(atomicLoad(&q_meta[M_CELL_E_MAX_X])));
+        let minCy = max(i32(floor((alo.y - pad.y) * invCell)), bitcast<i32>(atomicLoad(&q_meta[M_CELL_E_MIN_Y])));
+        let maxCy = min(i32(floor((ahi.y + pad.y) * invCell)), bitcast<i32>(atomicLoad(&q_meta[M_CELL_E_MAX_Y])));
+        let minCz = max(i32(floor((alo.z - pad.z) * invCell)), bitcast<i32>(atomicLoad(&q_meta[M_CELL_E_MIN_Z])));
+        let maxCz = min(i32(floor((ahi.z + pad.z) * invCell)), bitcast<i32>(atomicLoad(&q_meta[M_CELL_E_MAX_Z])));
+        if (minCx > maxCx || minCy > maxCy || minCz > maxCz) { return; }
+
+        let x0 = minCx & HASH_X_MASK;
+        let x1 = maxCx & HASH_X_MASK;
+        let nsp = select(2, 1, x0 <= x1);
+        let capO = q_u.maxOuterEe;
+        let capS = q_u.maxSubEe;
         let eeBase = q_u.offOuterEe;
+        var nO = 0u;
+        var nG = 0u;
+        var nD = 0u;
 
-        for (var dz = -1; dz <= 1; dz = dz + 1) {
-            let zbase = u32((cz + dz) & HASH_MASK) << 8u;
-            for (var dy = -1; dy <= 1; dy = dy + 1) {
-                let base = zbase | (u32((cy + dy) & HASH_MASK) << 4u);
-                for (var sp = 0; sp < nspan; sp = sp + 1) {
-                    let loIdx = select(base, base + u32(sx), sp == 0);
-                    let hiIdx = select(base + u32(sxHi1), base + u32(sxHi0), sp == 0);
-                    var lo = q_hash[H_E_OFFSETS + loIdx];
-                    let hi = q_hash[H_E_OFFSETS + hiIdx];
-                    // Undirected pairs: strictly rowB > row (HALF as many pairs as directed!)
+        for (var qz = minCz; qz <= maxCz; qz = qz + 1) {
+            let zbase = u32(qz & HASH_Z_MASK) << 9u;
+            for (var qy = minCy; qy <= maxCy; qy = qy + 1) {
+                let yzbase = zbase | (u32(qy & HASH_Y_MASK) << 5u);
+                for (var sp = 0; sp < nsp; sp = sp + 1) {
+                    var lo = q_hash[H_E_OFFSETS + yzbase + u32(select(0, x0, sp == 0))];
+                    let hi = q_hash[H_E_OFFSETS + yzbase + u32(select(x1 + 1, select(32, x1 + 1, x0 <= x1), sp == 0))];
                     if (hi <= row + 1u) { continue; }
                     if (lo <= row) { lo = row + 1u; }
-                    for (var rowB = lo + lane; rowB < hi; rowB = rowB + 32u) {
-                        let soB = q_u.offSortedE + rowB * 16u;
-                        let blo = vec3<f32>(q_prim[soB + 6u], q_prim[soB + 7u], q_prim[soB + 8u]);
-                        let bhi = vec3<f32>(q_prim[soB + 9u], q_prim[soB + 10u], q_prim[soB + 11u]);
+                    for (var rowB = lo + lane; rowB < hi; rowB = rowB + 8u) {
+                        let hoB = offHotE + rowB * 4u;
+                        let bh0 = unpack2x16float(bitcast<u32>(q_prim[hoB + 0u]));
+                        let bh1 = unpack2x16float(bitcast<u32>(q_prim[hoB + 1u]));
+                        let bh2 = unpack2x16float(bitcast<u32>(q_prim[hoB + 2u]));
+                        let rB  = unpack2x16float(bitcast<u32>(q_prim[hoB + 3u]));
+                        let rPair = rOutA + rB.x;
+                        let r2 = rPair * rPair;
+                        let r2a = (rPair + 1.0e-5) * (rPair + 1.0e-5);
+                        let blo = vec3<f32>(bh0.x, bh0.y, bh1.x);
+                        let bhi = vec3<f32>(bh1.y, bh2.x, bh2.y);
                         if (aabbBoxDistSq(alo, ahi, blo, bhi) >= r2a) { continue; }
-                        let b0 = bitcast<u32>(q_prim[soB + 12u]);
-                        let b1 = bitcast<u32>(q_prim[soB + 13u]);
+                        let soB = q_u.offSortedE + rowB * 8u;
+                        let b01 = bitcast<u32>(q_prim[soB + 6u]);
+                        let b0 = b01 & 0xFFFFu;
+                        let b1 = b01 >> 16u;
                         if (a0 == b0 || a0 == b1 || a1 == b0 || a1 == b1) { continue; }
-                        let eb = bitcast<u32>(q_prim[soB + 14u]);
+                        let eb = bitcast<u32>(q_prim[soB + 7u]);
                         let eaMin = min(src, eb);
                         let ebMax = max(src, eb);
-                        if (csrContains(&q_filt, q_u.offEeFiltOff, q_u.offEeFiltTgt, eaMin, ebMax)) { continue; }
+                        if (hasEeFilt && csrContains(&q_filt, q_u.offEeFiltOff, q_u.offEeFiltTgt, eaMin, ebMax)) { continue; }
                         let pb0 = vec3<f32>(q_prim[soB + 0u], q_prim[soB + 1u], q_prim[soB + 2u]);
                         let pb1 = vec3<f32>(q_prim[soB + 3u], q_prim[soB + 4u], q_prim[soB + 5u]);
-                        if (segDistSq(pa0, pa1, pb0, pb1, q_u.edgeEps) < r2) {
-                            let dst = atomicAdd(&q_meta[M_OUTER_EE], 1u);
-                            if (dst < cap) {
-                                q_pairs[eeBase + dst * 2u] = eaMin;
-                                q_pairs[eeBase + dst * 2u + 1u] = ebMax;
+                        let d2 = segDistSq(pa0, pa1, pb0, pb1, q_u.edgeEps);
+                        if (d2 < r2) {
+                            q_oBuf[nO * 64u + lid] = eaMin | (ebMax << 16u);
+                            nO += 1u;
+                            if (nO == 16u) { q_flushOuter(lid, 16u, M_OUTER_EE, eeBase, capO); nO = 0u; }
+                            let mDat = rSubA + rB.y;
+                            let mGrad = mDat + cRad;
+                            if (d2 <= mGrad * mGrad) {
+                                let pk = vec2<u32>(a01, b01);
+                                q_gBuf[nG * 64u + lid] = pk;
+                                nG += 1u;
+                                if (nG == 4u) { q_flushGrad(lid, 4u, M_GRAD_EE, q_u.offGradEe, capS); nG = 0u; }
+                                if (d2 <= mDat * mDat) {
+                                    q_dBuf[nD * 64u + lid] = pk;
+                                    nD += 1u;
+                                    if (nD == 4u) { q_flushDat(lid, 4u, M_DAT_EE, q_u.offDatEe, capS); nD = 0u; }
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        q_flushOuter(lid, nO, M_OUTER_EE, eeBase, capO);
+        q_flushGrad(lid, nG, M_GRAD_EE, q_u.offGradEe, capS);
+        q_flushDat(lid, nD, M_DAT_EE, q_u.offDatEe, capS);
     }
 }
 
 // =========================================================================
-// 4. Outer Finalize + Two-Level Narrowband Compaction (<= 7 storage buffers)
+// 4. Two-Level Narrowband Compaction (<= 6 storage buffers)
 // =========================================================================
 
 @group(0) @binding(0) var<uniform> nb_u: BpUniforms;
@@ -1094,68 +1638,27 @@ fn bp_hash_query_vtee(
 @group(0) @binding(4) var<storage, read_write> nb_ref: array<f32>;
 @group(0) @binding(5) var<storage, read_write> nb_prim: array<f32>;
 @group(0) @binding(6) var<storage, read_write> nb_meta: array<atomic<u32>>;
-@group(0) @binding(7) var<storage, read_write> nb_ind: array<u32>;
+@group(0) @binding(7) var<storage, read> nb_stepAux: array<f32>;
 
-// Fused outer hash finalize + narrowband indirect setup (saves 1 dispatch per refresh!)
-@compute @workgroup_size(1)
-fn bp_hash_fin_and_set_nb() {
-    if (atomicLoad(&nb_meta[M_OUTER_RAN]) != 0u) {
-        var ovt = atomicLoad(&nb_meta[M_OUTER_VT]);
-        if (ovt > nb_u.maxOuterVt) {
-            ovt = nb_u.maxOuterVt;
-            atomicStore(&nb_meta[M_OUTER_VT], ovt);
-            atomicStore(&nb_meta[M_VT_OVF], 1u);
-        }
-        var oee = atomicLoad(&nb_meta[M_OUTER_EE]);
-        if (oee > nb_u.maxOuterEe) {
-            oee = nb_u.maxOuterEe;
-            atomicStore(&nb_meta[M_OUTER_EE], oee);
-            atomicStore(&nb_meta[M_EE_OVF], 1u);
-        }
-        atomicStore(&nb_meta[M_OUTER_VALID], 1u);
-        atomicStore(&nb_meta[M_NEED_OUTER], 0u);
-        atomicStore(&nb_meta[M_NEED_NB], 1u);
-        atomicStore(&nb_meta[M_OUTER_RAN], 0u);
-    }
-
-    let need = (atomicLoad(&nb_meta[M_NEED_NB]) != 0u) || (atomicLoad(&nb_meta[M_NB_VALID]) == 0u);
-    if (need) {
-        atomicStore(&nb_meta[M_GRAD_VT], 0u);
-        atomicStore(&nb_meta[M_GRAD_EE], 0u);
-        atomicStore(&nb_meta[M_DAT_VT], 0u);
-        atomicStore(&nb_meta[M_DAT_EE], 0u);
-    }
-    let ovt = atomicLoad(&nb_meta[M_OUTER_VT]);
-    let oee = atomicLoad(&nb_meta[M_OUTER_EE]);
-    let wgVt = select(0u, min((ovt + 127u) / 128u, 2048u), need && ovt > 0u);
-    let wgEe = select(0u, min((oee + 127u) / 128u, 2048u), need && oee > 0u);
-    atomicStore(&nb_meta[M_NB_WG_VT], wgVt);
-    atomicStore(&nb_meta[M_NB_WG_EE], wgEe);
-    atomicStore(&nb_meta[M_NB_RAN], select(0u, 1u, need));
-
-    setIndirectSlot(&nb_ind, IND_NB_PREP,  select(0u, nb_u.wgV, need));
-    setIndirectSlot(&nb_ind, IND_NB_AABBS, select(0u, nb_u.wgFE, need));
-    setIndirectSlot(&nb_ind, IND_NB_VTEE,  wgVt + wgEe);
-    setIndirectSlot(&nb_ind, IND_NB_1,     select(0u, 1u, need));
-}
-
-// Build per-vertex subRef + adaptive r_v[i] (1.5mm floor prevents single-vertex L-BFGS clipping spikes!)
+// Build per-vertex subRef + adaptive r_v[i] after predictor commit
 @compute @workgroup_size(64)
 fn bp_nb_prep_build(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     let V = nb_u.V;
     if (i >= V) { return; }
     let rBase = V * 12u; // 4 * 3V floats
+    let rOut = nb_ref[V * 13u + i];
     let cp = ldV3_ro(&nb_cand, i);
     let pp = ldV3_ro(&nb_pos, i);
-    let minR = min(0.0015, nb_u.datRadius);
+    let dOff = 5u * V + i * 12u + 3u;
+    let inrt = vec3<f32>(nb_stepAux[dOff], nb_stepAux[dOff + 1u], nb_stepAux[dOff + 2u]);
     let usePrev = atomicLoad(&nb_meta[M_HAS_PREV]) != 0u;
     let predMove = length(cp - pp);
+    let velMove = length(inrt - pp);
     let optMove = select(0.0, length(pp - ldV3_rw(&nb_ref, 3u * V + i)), usePrev);
-    let dispR = max(2.2 * optMove + 0.0005, 1.5 * predMove + 0.0005);
     stV3(&nb_ref, 2u * V + i, cp); // subRef
     stV3(&nb_ref, 3u * V + i, cp); // prevPostPred
-    nb_ref[rBase + i] = clamp(dispR, minR, nb_u.datRadius);
+    nb_ref[rBase + i] = computeSubRadiusBuild(predMove, optMove, velMove, rOut);
 }
 
 // Expand per-vertex subRef + r_v[i] (used on inner refresh during iterations)
@@ -1168,17 +1671,15 @@ fn bp_nb_prep_expand(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (i >= V) { return; }
     let rBase = V * 12u;
+    let rOut = nb_ref[V * 13u + i];
     let cp = ldV3_ro(&nb_cand, i);
     let moved = length(cp - ldV3_rw(&nb_ref, 2u * V + i));
-    var r = nb_ref[rBase + i];
-    if (moved >= r * 0.70) {
-        r = min(nb_u.datRadius, max(r * 3.0, moved * 2.2 + 0.0010));
-    }
+    let r = computeSubRadiusExpand(moved, nb_ref[rBase + i], rOut);
     stV3(&nb_ref, 2u * V + i, cp);
     nb_ref[rBase + i] = r;
 }
 
-// Build face & edge narrowband AABBs + radii in ONE dispatch!
+// Build face & edge narrowband 16B f16 AABBs + radii in ONE dispatch!
 @compute @workgroup_size(64)
 fn bp_nb_build_aabbs(
     @builtin(local_invocation_id) lid_v: vec3<u32>,
@@ -1198,10 +1699,14 @@ fn bp_nb_build_aabbs(
         let pc = ldV3_rw(&nb_ref, 2u * V + c);
         let lo = min(pa, min(pb, pc));
         let hi = max(pa, max(pb, pc));
+        let loP = lo - max(abs(lo) * 0.002, vec3<f32>(1.0e-4));
+        let hiP = hi + max(abs(hi) * 0.002, vec3<f32>(1.0e-4));
         let fr = max(nb_ref[rBase + a], max(nb_ref[rBase + b], nb_ref[rBase + c]));
-        let o = nb_u.offNbF + f * 8u;
-        nb_prim[o + 0u] = lo.x; nb_prim[o + 1u] = lo.y; nb_prim[o + 2u] = lo.z; nb_prim[o + 3u] = fr;
-        nb_prim[o + 4u] = hi.x; nb_prim[o + 5u] = hi.y; nb_prim[o + 6u] = hi.z; nb_prim[o + 7u] = 0.0;
+        let o = nb_u.offNbF + f * 4u;
+        nb_prim[o + 0u] = bitcast<f32>(pack2x16float(vec2<f32>(loP.x, loP.y)));
+        nb_prim[o + 1u] = bitcast<f32>(pack2x16float(vec2<f32>(loP.z, hiP.x)));
+        nb_prim[o + 2u] = bitcast<f32>(pack2x16float(vec2<f32>(hiP.y, hiP.z)));
+        nb_prim[o + 3u] = fr;
     } else {
         let e = (wgid.x - wgF) * 64u + lid;
         if (e >= nb_u.E) { return; }
@@ -1211,14 +1716,18 @@ fn bp_nb_build_aabbs(
         let pb = ldV3_rw(&nb_ref, 2u * V + b);
         let lo = min(pa, pb);
         let hi = max(pa, pb);
+        let loP = lo - max(abs(lo) * 0.002, vec3<f32>(1.0e-4));
+        let hiP = hi + max(abs(hi) * 0.002, vec3<f32>(1.0e-4));
         let er = max(nb_ref[rBase + a], nb_ref[rBase + b]);
-        let o = nb_u.offNbE + e * 8u;
-        nb_prim[o + 0u] = lo.x; nb_prim[o + 1u] = lo.y; nb_prim[o + 2u] = lo.z; nb_prim[o + 3u] = er;
-        nb_prim[o + 4u] = hi.x; nb_prim[o + 5u] = hi.y; nb_prim[o + 6u] = hi.z; nb_prim[o + 7u] = 0.0;
+        let o = nb_u.offNbE + e * 4u;
+        nb_prim[o + 0u] = bitcast<f32>(pack2x16float(vec2<f32>(loP.x, loP.y)));
+        nb_prim[o + 1u] = bitcast<f32>(pack2x16float(vec2<f32>(loP.z, hiP.x)));
+        nb_prim[o + 2u] = bitcast<f32>(pack2x16float(vec2<f32>(hiP.y, hiP.z)));
+        nb_prim[o + 3u] = er;
     }
 }
 
-// Fused narrowband compaction (VT + EE in ONE dispatch! 5 storage buffers!)
+// Fused narrowband compaction with workgroup-scanned batched atomics (VT + EE in ONE dispatch!)
 @group(0) @binding(0) var<uniform> cp_u: BpUniforms;
 @group(0) @binding(1) var<storage, read> cp_filt: array<u32>;
 @group(0) @binding(2) var<storage, read> cp_ref: array<f32>;
@@ -1226,96 +1735,211 @@ fn bp_nb_build_aabbs(
 @group(0) @binding(4) var<storage, read_write> cp_pairs: array<u32>;
 @group(0) @binding(5) var<storage, read_write> cp_meta: array<atomic<u32>>;
 
+var<workgroup> cp_scan: array<u32, 128>;
+var<workgroup> cp_u0: u32;
+var<workgroup> cp_u1: u32;
+var<workgroup> cp_baseG: u32;
+var<workgroup> cp_baseD: u32;
+
+// @SUBGROUP_FALLBACK_START
+fn cp_scan_alloc(lid: u32, _sgLane: u32, _sgSize: u32, packed: u32, mGrad: u32, mDat: u32) -> u32 {
+    cp_scan[lid] = packed;
+    workgroupBarrier();
+    for (var off = 1u; off < 128u; off <<= 1u) {
+        let val = select(0u, cp_scan[lid - off], lid >= off);
+        workgroupBarrier();
+        cp_scan[lid] += val;
+        workgroupBarrier();
+    }
+    let inc = cp_scan[lid];
+    if (lid == 127u) {
+        let totG = inc & 0xFFFFu;
+        let totD = inc >> 16u;
+        cp_baseG = select(0u, atomicAdd(&cp_meta[mGrad], totG), totG > 0u);
+        cp_baseD = select(0u, atomicAdd(&cp_meta[mDat], totD), totD > 0u);
+    }
+    workgroupBarrier();
+    return inc - packed;
+}
+// @SUBGROUP_VARIANT_START
+/*
+fn cp_scan_alloc(lid: u32, sgLane: u32, sgSize: u32, packed: u32, mGrad: u32, mDat: u32) -> u32 {
+    let sgExc = subgroupExclusiveAdd(packed);
+    let sgTot = subgroupAdd(packed);
+    let sgIdx = lid / sgSize;
+    if (sgLane == 0u) {
+        cp_scan[sgIdx] = sgTot;
+    }
+    workgroupBarrier();
+    if (lid == 0u) {
+        var acc = 0u;
+        let nSg = max(1u, 128u / sgSize);
+        for (var s = 0u; s < nSg; s = s + 1u) {
+            let t = cp_scan[s];
+            cp_scan[s] = acc;
+            acc += t;
+        }
+        let totG = acc & 0xFFFFu;
+        let totD = acc >> 16u;
+        cp_baseG = select(0u, atomicAdd(&cp_meta[mGrad], totG), totG > 0u);
+        cp_baseD = select(0u, atomicAdd(&cp_meta[mDat], totD), totD > 0u);
+    }
+    workgroupBarrier();
+    return cp_scan[sgIdx] + sgExc;
+}
+*/
+// @SUBGROUP_END
+
 @compute @workgroup_size(128)
 fn bp_nb_compact_vtee(
     @builtin(local_invocation_id) lid_v: vec3<u32>,
-    @builtin(workgroup_id) wgid: vec3<u32>
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    // @SUBGROUP_FALLBACK_START
+    // @SUBGROUP_VARIANT_START
+    /* @builtin(subgroup_invocation_id) sgLane: u32,
+       @builtin(subgroup_size) sgSize: u32, */
+    // @SUBGROUP_END
 ) {
+    // @SUBGROUP_FALLBACK_START
+    let sgLane = 0u; let sgSize = 128u;
+    // @SUBGROUP_VARIANT_START
+    /* */
+    // @SUBGROUP_END
     let lid = lid_v.x;
-    let wgVt = atomicLoad(&cp_meta[M_NB_WG_VT]);
+    if (lid == 0u) {
+        let wgVt = atomicLoad(&cp_meta[M_NB_WG_VT]);
+        cp_u0 = wgVt;
+        if (wgid.x < wgVt) {
+            cp_u1 = atomicLoad(&cp_meta[M_OUTER_VT]);
+        } else {
+            cp_u1 = atomicLoad(&cp_meta[M_OUTER_EE]);
+        }
+    }
+    let wgVt = workgroupUniformLoad(&cp_u0);
+    let total = workgroupUniformLoad(&cp_u1);
     let V = cp_u.V;
 
     if (wgid.x < wgVt) {
-        let nOvt = atomicLoad(&cp_meta[M_OUTER_VT]);
         let stride = wgVt * 128u;
         let rBase = V * 12u;
-        var k = wgid.x * 128u + lid;
-        while (k < nOvt) {
-            let v = cp_pairs[k * 2u];
-            let f = cp_pairs[k * 2u + 1u];
-            let pv = ldV3_ro(&cp_ref, 2u * V + v);
-            let o = cp_u.offNbF + f * 8u;
-            let flo = vec3<f32>(cp_prim[o + 0u], cp_prim[o + 1u], cp_prim[o + 2u]);
-            let fr  = cp_prim[o + 3u];
-            let fhi = vec3<f32>(cp_prim[o + 4u], cp_prim[o + 5u], cp_prim[o + 6u]);
-            let mDat = cp_ref[rBase + v] + fr + 1.0e-4;
-            let mGrad = mDat + cp_u.clothRadius;
-            if (aabbPointDistSq(flo, fhi, pv) <= mGrad * mGrad) {
-                let fo = cp_u.offFaces + f * 3u;
-                let a = ldV3_ro(&cp_ref, 2u * V + cp_filt[fo]);
-                let b = ldV3_ro(&cp_ref, 2u * V + cp_filt[fo + 1u]);
-                let c = ldV3_ro(&cp_ref, 2u * V + cp_filt[fo + 2u]);
-                let d2 = triDistSq(pv, a, b, c);
-                if (d2 <= mGrad * mGrad) {
-                    let dst = atomicAdd(&cp_meta[M_GRAD_VT], 1u);
-                    if (dst < cp_u.maxSubVt) {
-                        cp_pairs[cp_u.offGradVt + dst * 2u] = v;
-                        cp_pairs[cp_u.offGradVt + dst * 2u + 1u] = f;
-                    }
-                    if (d2 <= mDat * mDat) {
-                        let dd = atomicAdd(&cp_meta[M_DAT_VT], 1u);
-                        if (dd < cp_u.maxSubVt) {
-                            cp_pairs[cp_u.offDatVt + dd * 2u] = v;
-                            cp_pairs[cp_u.offDatVt + dd * 2u + 1u] = f;
-                        }
+        for (var baseK = wgid.x * 128u; baseK < total; baseK += stride) {
+            let k = baseK + lid;
+            var pk0 = 0u; var pk1 = 0u;
+            var isGrad = 0u; var isDat = 0u;
+            if (k < total) {
+                let opk = cp_pairs[k];
+                let v = opk & 0xFFFFu;
+                let f = opk >> 16u;
+                let pv = ldV3_ro(&cp_ref, 2u * V + v);
+                let o = cp_u.offNbF + f * 4u;
+                let h0 = unpack2x16float(bitcast<u32>(cp_prim[o + 0u]));
+                let h1 = unpack2x16float(bitcast<u32>(cp_prim[o + 1u]));
+                let h2 = unpack2x16float(bitcast<u32>(cp_prim[o + 2u]));
+                let fr = cp_prim[o + 3u];
+                let flo = vec3<f32>(h0.x, h0.y, h1.x);
+                let fhi = vec3<f32>(h1.y, h2.x, h2.y);
+                let mDat = cp_ref[rBase + v] + fr + 1.0e-4;
+                let mGrad = mDat + cp_u.clothRadius;
+                if (aabbPointDistSq(flo, fhi, pv) <= mGrad * mGrad) {
+                    let fo = cp_u.offFaces + f * 3u;
+                    let fv0 = cp_filt[fo];
+                    let fv1 = cp_filt[fo + 1u];
+                    let fv2 = cp_filt[fo + 2u];
+                    let a = ldV3_ro(&cp_ref, 2u * V + fv0);
+                    let b = ldV3_ro(&cp_ref, 2u * V + fv1);
+                    let c = ldV3_ro(&cp_ref, 2u * V + fv2);
+                    let d2 = triDistSq(pv, a, b, c);
+                    if (d2 <= mGrad * mGrad) {
+                        pk0 = v | (fv0 << 16u);
+                        pk1 = fv1 | (fv2 << 16u);
+                        isGrad = 1u;
+                        if (d2 <= mDat * mDat) { isDat = 1u; }
                     }
                 }
             }
-            k += stride;
+            // Pack (isGrad, isDat) into one u32 and scan once per 128 pairs -> <=2 global atomics/WG
+            let packed = isGrad | (isDat << 16u);
+            let exc = cp_scan_alloc(lid, sgLane, sgSize, packed, M_GRAD_VT, M_DAT_VT);
+            if (isGrad != 0u) {
+                let dst = cp_baseG + (exc & 0xFFFFu);
+                if (dst < cp_u.maxSubVt) {
+                    cp_pairs[cp_u.offGradVt + dst * 2u] = pk0;
+                    cp_pairs[cp_u.offGradVt + dst * 2u + 1u] = pk1;
+                }
+                if (isDat != 0u) {
+                    let dd = cp_baseD + (exc >> 16u);
+                    if (dd < cp_u.maxSubVt) {
+                        cp_pairs[cp_u.offDatVt + dd * 2u] = pk0;
+                        cp_pairs[cp_u.offDatVt + dd * 2u + 1u] = pk1;
+                    }
+                }
+            }
+            workgroupBarrier();
         }
     } else {
-        let wgEe = atomicLoad(&cp_meta[M_NB_WG_EE]);
-        let nOee = atomicLoad(&cp_meta[M_OUTER_EE]);
+        if (lid == 0u) { cp_u0 = atomicLoad(&cp_meta[M_NB_WG_EE]); }
+        let wgEe = workgroupUniformLoad(&cp_u0);
         let stride = wgEe * 128u;
         let eeBase = cp_u.offOuterEe;
-        var k = (wgid.x - wgVt) * 128u + lid;
-        while (k < nOee) {
-            let ea = cp_pairs[eeBase + k * 2u];
-            let eb = cp_pairs[eeBase + k * 2u + 1u];
-            let oa = cp_u.offNbE + ea * 8u;
-            let ob = cp_u.offNbE + eb * 8u;
-            let alo = vec3<f32>(cp_prim[oa + 0u], cp_prim[oa + 1u], cp_prim[oa + 2u]);
-            let ar  = cp_prim[oa + 3u];
-            let ahi = vec3<f32>(cp_prim[oa + 4u], cp_prim[oa + 5u], cp_prim[oa + 6u]);
-            let blo = vec3<f32>(cp_prim[ob + 0u], cp_prim[ob + 1u], cp_prim[ob + 2u]);
-            let br  = cp_prim[ob + 3u];
-            let bhi = vec3<f32>(cp_prim[ob + 4u], cp_prim[ob + 5u], cp_prim[ob + 6u]);
-            let mDat = ar + br + 1.0e-4;
-            let mGrad = mDat + cp_u.clothRadius;
-            if (aabbBoxDistSq(alo, ahi, blo, bhi) <= mGrad * mGrad) {
-                let eao = cp_u.offEdges + ea * 2u;
-                let ebo = cp_u.offEdges + eb * 2u;
-                let a0 = ldV3_ro(&cp_ref, 2u * V + cp_filt[eao]);
-                let a1 = ldV3_ro(&cp_ref, 2u * V + cp_filt[eao + 1u]);
-                let b0 = ldV3_ro(&cp_ref, 2u * V + cp_filt[ebo]);
-                let b1 = ldV3_ro(&cp_ref, 2u * V + cp_filt[ebo + 1u]);
-                let d2 = segDistSq(a0, a1, b0, b1, cp_u.edgeEps);
-                if (d2 <= mGrad * mGrad) {
-                    let dst = atomicAdd(&cp_meta[M_GRAD_EE], 1u);
-                    if (dst < cp_u.maxSubEe) {
-                        cp_pairs[cp_u.offGradEe + dst * 2u] = ea;
-                        cp_pairs[cp_u.offGradEe + dst * 2u + 1u] = eb;
-                    }
-                    if (d2 <= mDat * mDat) {
-                        let dd = atomicAdd(&cp_meta[M_DAT_EE], 1u);
-                        if (dd < cp_u.maxSubEe) {
-                            cp_pairs[cp_u.offDatEe + dd * 2u] = ea;
-                            cp_pairs[cp_u.offDatEe + dd * 2u + 1u] = eb;
-                        }
+        for (var baseK = (wgid.x - wgVt) * 128u; baseK < total; baseK += stride) {
+            let k = baseK + lid;
+            var pk0 = 0u; var pk1 = 0u;
+            var isGrad = 0u; var isDat = 0u;
+            if (k < total) {
+                let opk = cp_pairs[eeBase + k];
+                let ea = opk & 0xFFFFu;
+                let eb = opk >> 16u;
+                let oa = cp_u.offNbE + ea * 4u;
+                let ob = cp_u.offNbE + eb * 4u;
+                let ah0 = unpack2x16float(bitcast<u32>(cp_prim[oa + 0u]));
+                let ah1 = unpack2x16float(bitcast<u32>(cp_prim[oa + 1u]));
+                let ah2 = unpack2x16float(bitcast<u32>(cp_prim[oa + 2u]));
+                let ar  = cp_prim[oa + 3u];
+                let alo = vec3<f32>(ah0.x, ah0.y, ah1.x);
+                let ahi = vec3<f32>(ah1.y, ah2.x, ah2.y);
+                let bh0 = unpack2x16float(bitcast<u32>(cp_prim[ob + 0u]));
+                let bh1 = unpack2x16float(bitcast<u32>(cp_prim[ob + 1u]));
+                let bh2 = unpack2x16float(bitcast<u32>(cp_prim[ob + 2u]));
+                let br  = cp_prim[ob + 3u];
+                let blo = vec3<f32>(bh0.x, bh0.y, bh1.x);
+                let bhi = vec3<f32>(bh1.y, bh2.x, bh2.y);
+                let mDat = ar + br + 1.0e-4;
+                let mGrad = mDat + cp_u.clothRadius;
+                if (aabbBoxDistSq(alo, ahi, blo, bhi) <= mGrad * mGrad) {
+                    let eao = cp_u.offEdges + ea * 2u;
+                    let ebo = cp_u.offEdges + eb * 2u;
+                    let ia0 = cp_filt[eao]; let ia1 = cp_filt[eao + 1u];
+                    let ib0 = cp_filt[ebo]; let ib1 = cp_filt[ebo + 1u];
+                    let a0 = ldV3_ro(&cp_ref, 2u * V + ia0);
+                    let a1 = ldV3_ro(&cp_ref, 2u * V + ia1);
+                    let b0 = ldV3_ro(&cp_ref, 2u * V + ib0);
+                    let b1 = ldV3_ro(&cp_ref, 2u * V + ib1);
+                    let d2 = segDistSq(a0, a1, b0, b1, cp_u.edgeEps);
+                    if (d2 <= mGrad * mGrad) {
+                        pk0 = ia0 | (ia1 << 16u);
+                        pk1 = ib0 | (ib1 << 16u);
+                        isGrad = 1u;
+                        if (d2 <= mDat * mDat) { isDat = 1u; }
                     }
                 }
             }
-            k += stride;
+            let packed = isGrad | (isDat << 16u);
+            let exc = cp_scan_alloc(lid, sgLane, sgSize, packed, M_GRAD_EE, M_DAT_EE);
+            if (isGrad != 0u) {
+                let dst = cp_baseG + (exc & 0xFFFFu);
+                if (dst < cp_u.maxSubEe) {
+                    cp_pairs[cp_u.offGradEe + dst * 2u] = pk0;
+                    cp_pairs[cp_u.offGradEe + dst * 2u + 1u] = pk1;
+                }
+                if (isDat != 0u) {
+                    let dd = cp_baseD + (exc >> 16u);
+                    if (dd < cp_u.maxSubEe) {
+                        cp_pairs[cp_u.offDatEe + dd * 2u] = pk0;
+                        cp_pairs[cp_u.offDatEe + dd * 2u + 1u] = pk1;
+                    }
+                }
+            }
+            workgroupBarrier();
         }
     }
 }
@@ -1325,32 +1949,73 @@ fn bp_nb_compact_vtee(
 @group(0) @binding(2) var<storage, read_write> fn_ind: array<u32>;
 @group(0) @binding(3) var<storage, read_write> fn_scalars: SimScalars;
 
+// Direct 1-WG dispatch (early-returns when clean) so bpIndirect is never bound
+// as both indirect and read_write storage in the same dispatch scope.
 @compute @workgroup_size(1)
 fn bp_nb_finalize() {
-    atomicStore(&fn_scalars.detectCount, atomicLoad(&fn_meta[M_OUTER_REFS]));
-    if (atomicLoad(&fn_meta[M_NB_RAN]) == 0u) {
-        let predAct0 = atomicLoad(&fn_meta[M_PRED_ACTIVE]) != 0u;
-        let wgDat = atomicLoad(&fn_meta[M_DAT_WG_VT]) + atomicLoad(&fn_meta[M_DAT_WG_EE]);
-        setIndirectSlot(&fn_ind, IND_PRED_V,   select(0u, fn_u.wgV, predAct0));
-        setIndirectSlot(&fn_ind, IND_PRED_DAT, select(0u, wgDat, predAct0));
-        return;
+    if (atomicLoad(&fn_meta[M_NB_RAN]) == 0u) { return; }
+    let outerRan = atomicLoad(&fn_meta[M_OUTER_RAN]) != 0u;
+    var ovfNow = false;
+
+    if (outerRan) {
+        var ovt = atomicLoad(&fn_meta[M_OUTER_VT]);
+        if (ovt > fn_u.maxOuterVt) {
+            ovt = fn_u.maxOuterVt;
+            atomicStore(&fn_meta[M_OUTER_VT], ovt);
+            atomicStore(&fn_meta[M_VT_OVF], 1u);
+            ovfNow = true;
+        }
+        var oee = atomicLoad(&fn_meta[M_OUTER_EE]);
+        if (oee > fn_u.maxOuterEe) {
+            oee = fn_u.maxOuterEe;
+            atomicStore(&fn_meta[M_OUTER_EE], oee);
+            atomicStore(&fn_meta[M_EE_OVF], 1u);
+            ovfNow = true;
+        }
+        atomicStore(&fn_meta[M_OUTER_RAN], 0u);
     }
+
     var gvt = atomicLoad(&fn_meta[M_GRAD_VT]);
     var gee = atomicLoad(&fn_meta[M_GRAD_EE]);
     var dvt = atomicLoad(&fn_meta[M_DAT_VT]);
     var dee = atomicLoad(&fn_meta[M_DAT_EE]);
-    if (gvt > fn_u.maxSubVt) { gvt = fn_u.maxSubVt; atomicStore(&fn_meta[M_VT_OVF], 1u); }
-    if (gee > fn_u.maxSubEe) { gee = fn_u.maxSubEe; atomicStore(&fn_meta[M_EE_OVF], 1u); }
-    if (dvt > fn_u.maxSubVt) { dvt = fn_u.maxSubVt; atomicStore(&fn_meta[M_VT_OVF], 1u); }
-    if (dee > fn_u.maxSubEe) { dee = fn_u.maxSubEe; atomicStore(&fn_meta[M_EE_OVF], 1u); }
+    if (gvt > fn_u.maxSubVt) { gvt = fn_u.maxSubVt; atomicStore(&fn_meta[M_VT_OVF], 1u); ovfNow = true; }
+    if (gee > fn_u.maxSubEe) { gee = fn_u.maxSubEe; atomicStore(&fn_meta[M_EE_OVF], 1u); ovfNow = true; }
+    if (dvt > fn_u.maxSubVt) { dvt = fn_u.maxSubVt; atomicStore(&fn_meta[M_VT_OVF], 1u); ovfNow = true; }
+    if (dee > fn_u.maxSubEe) { dee = fn_u.maxSubEe; atomicStore(&fn_meta[M_EE_OVF], 1u); ovfNow = true; }
 
     atomicStore(&fn_meta[M_GRAD_VT], gvt);
     atomicStore(&fn_meta[M_GRAD_EE], gee);
     atomicStore(&fn_meta[M_DAT_VT],  dvt);
     atomicStore(&fn_meta[M_DAT_EE],  dee);
-    atomicStore(&fn_meta[M_NB_VALID], 1u);
-    atomicStore(&fn_meta[M_NEED_NB], 0u);
-    atomicStore(&fn_meta[M_HAS_PREV], 1u);
+    atomicStore(&fn_meta[M_NB_RAN], 0u);
+
+    if (ovfNow) {
+        // Dropped pairs make ball budgets unsafe: zero motion until a clean outer rebuild fits.
+        atomicStore(&fn_meta[M_OVF_STEP], 1u);
+        atomicStore(&fn_meta[M_OUTER_VALID], 0u);
+        atomicStore(&fn_meta[M_NB_VALID], 0u);
+        atomicStore(&fn_meta[M_NEED_OUTER], 1u);
+        atomicStore(&fn_meta[M_NEED_NB], 0u);
+        let curCapBits = atomicLoad(&fn_meta[M_ADAPT_CAP]);
+        let curCap = select(bitcast<f32>(curCapBits), fn_u.maxOuterR, curCapBits == 0u);
+        let nextCap = max(curCap * 0.5, max(0.25 * fn_u.clothRadius, 0.0005));
+        atomicStore(&fn_meta[M_ADAPT_CAP], bitcast<u32>(nextCap));
+    } else {
+        atomicStore(&fn_meta[M_OVF_STEP], 0u);
+        if (outerRan) {
+            atomicStore(&fn_meta[M_OUTER_VALID], 1u);
+            atomicStore(&fn_meta[M_NEED_OUTER], 0u);
+            let curCapBits = atomicLoad(&fn_meta[M_ADAPT_CAP]);
+            if (curCapBits != 0u) {
+                let recCap = min(fn_u.maxOuterR, bitcast<f32>(curCapBits) * 1.02);
+                atomicStore(&fn_meta[M_ADAPT_CAP], select(bitcast<u32>(recCap), 0u, recCap >= fn_u.maxOuterR * 0.999));
+            }
+        }
+        atomicStore(&fn_meta[M_NB_VALID], 1u);
+        atomicStore(&fn_meta[M_NEED_NB], 0u);
+        atomicStore(&fn_meta[M_HAS_PREV], 1u);
+    }
 
     let wgGradVt = select(0u, min((gvt + 127u) / 128u, 2048u), gvt > 0u);
     let wgGradEe = select(0u, min((gee + 127u) / 128u, 2048u), gee > 0u);
@@ -1365,9 +2030,10 @@ fn bp_nb_finalize() {
     setIndirectSlot(&fn_ind, IND_GRAD_VTEE, wgGradVt + wgGradEe);
     setIndirectSlot(&fn_ind, IND_DAT_VTEE,  wgDatVt + wgDatEe);
 
-    let predAct = atomicLoad(&fn_meta[M_PRED_ACTIVE]) != 0u;
-    setIndirectSlot(&fn_ind, IND_PRED_V,   select(0u, fn_u.wgV, predAct));
-    setIndirectSlot(&fn_ind, IND_PRED_DAT, select(0u, wgDatVt + wgDatEe, predAct));
+    let predActive = !ovfNow && (atomicLoad(&fn_meta[M_PRED_ACTIVE]) != 0u);
+    atomicStore(&fn_meta[M_PRED_ACTIVE], 0u);
+    setIndirectSlot(&fn_ind, IND_PRED_V,   select(0u, fn_u.wgV, predActive));
+    setIndirectSlot(&fn_ind, IND_PRED_DAT, select(0u, wgDatVt + wgDatEe, predActive));
 
     // Mirror active narrowband counts + overflow into NeDO's scalarsBuf for HUD diagnostics!
     atomicStore(&fn_scalars.vtCount, gvt);
@@ -1471,10 +2137,9 @@ fn closestOnSeg(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
 @group(0) @binding(0) var<uniform> dt_u: BpUniforms;
 @group(0) @binding(1) var<storage, read> dt_x: array<f32>;
 @group(0) @binding(2) var<storage, read> dt_disp: array<f32>;
-@group(0) @binding(3) var<storage, read> dt_filt: array<u32>;
-@group(0) @binding(4) var<storage, read> dt_pairs: array<u32>;
-@group(0) @binding(5) var<storage, read> dt_meta: array<u32>;
-@group(0) @binding(6) var<storage, read_write> dt_frac: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read> dt_pairs: array<u32>;
+@group(0) @binding(4) var<storage, read> dt_meta: array<u32>;
+@group(0) @binding(5) var<storage, read_write> dt_frac: array<atomic<u32>>;
 
 fn atomicMinFrac(vid: u32, t: f32) {
     if (t >= 1.0) { return; }
@@ -1496,10 +2161,10 @@ fn bp_dat_trunc_vtee(
         let base = dt_u.offDatVt;
         var pair = wgid.x * 128u + lid;
         while (pair < count) {
-            let v0 = dt_pairs[base + pair * 2u];
-            let f  = dt_pairs[base + pair * 2u + 1u];
-            let fo = dt_u.offFaces + f * 3u;
-            let v1 = dt_filt[fo]; let v2 = dt_filt[fo + 1u]; let v3 = dt_filt[fo + 2u];
+            let pk0 = dt_pairs[base + pair * 2u];
+            let pk1 = dt_pairs[base + pair * 2u + 1u];
+            let v0 = pk0 & 0xFFFFu; let v1 = pk0 >> 16u;
+            let v2 = pk1 & 0xFFFFu; let v3 = pk1 >> 16u;
 
             let p = ldV3_ro(&dt_x, v0);
             let t0 = ldV3_ro(&dt_x, v1); let t1 = ldV3_ro(&dt_x, v2); let t2 = ldV3_ro(&dt_x, v3);
@@ -1516,11 +2181,14 @@ fn bp_dat_trunc_vtee(
                 var best = certifyVT(p - cl, p, t0, t1, t2);
                 if (!(best.ok && best.gap >= 2.0 * eps)) {
                     let faceN = featureCross(t1 - t0, t2 - t0);
-                    let axes = array<vec3<f32>, 4>(faceN, cross(faceN, t1 - t0), cross(faceN, t2 - t0), cross(faceN, t2 - t1));
-                    for (var a = 0u; a < 4u; a = a + 1u) {
-                        let cand = certifyVT(axes[a], p, t0, t1, t2);
-                        if (cand.ok && cand.gap > best.gap) { best = cand; }
-                    }
+                    var cand = certifyVT(faceN, p, t0, t1, t2);
+                    if (cand.ok && cand.gap > best.gap) { best = cand; }
+                    cand = certifyVT(cross(faceN, t1 - t0), p, t0, t1, t2);
+                    if (cand.ok && cand.gap > best.gap) { best = cand; }
+                    cand = certifyVT(cross(faceN, t2 - t0), p, t0, t1, t2);
+                    if (cand.ok && cand.gap > best.gap) { best = cand; }
+                    cand = certifyVT(cross(faceN, t2 - t1), p, t0, t1, t2);
+                    if (cand.ok && cand.gap > best.gap) { best = cand; }
                 }
                 if (best.ok && best.gap > 0.0) {
                     let vApp = max(-dot(best.n, dv), 0.0);
@@ -1541,12 +2209,10 @@ fn bp_dat_trunc_vtee(
         let base = dt_u.offDatEe;
         var pair = (wgid.x - wgVt) * 128u + lid;
         while (pair < count) {
-            let ea = dt_pairs[base + pair * 2u];
-            let eb = dt_pairs[base + pair * 2u + 1u];
-            let eao = dt_u.offEdges + ea * 2u;
-            let ebo = dt_u.offEdges + eb * 2u;
-            let ia0 = dt_filt[eao]; let ia1 = dt_filt[eao + 1u];
-            let ib0 = dt_filt[ebo]; let ib1 = dt_filt[ebo + 1u];
+            let pk0 = dt_pairs[base + pair * 2u];
+            let pk1 = dt_pairs[base + pair * 2u + 1u];
+            let ia0 = pk0 & 0xFFFFu; let ia1 = pk0 >> 16u;
+            let ib0 = pk1 & 0xFFFFu; let ib1 = pk1 >> 16u;
 
             let a0 = ldV3_ro(&dt_x, ia0); let a1 = ldV3_ro(&dt_x, ia1);
             let b0 = ldV3_ro(&dt_x, ib0); let b1 = ldV3_ro(&dt_x, ib1);
@@ -1566,17 +2232,22 @@ fn bp_dat_trunc_vtee(
                 var best = certifyEE(axis0, a0, a1, b0, b1);
                 if (!(best.ok && best.gap >= 2.0 * eps)) {
                     let da2 = dot(da, da); let db2 = dot(db, db);
-                    let axes = array<vec3<f32>, 7>(
-                        featureCross(db, da),
-                        a0 - closestOnSeg(a0, b0, b1),
-                        a1 - closestOnSeg(a1, b0, b1),
-                        closestOnSeg(b0, a0, a1) - b0,
-                        closestOnSeg(b1, a0, a1) - b1,
-                        select(vec3<f32>(0.0), axis0 - da * (dot(axis0, da) / da2), da2 > SMALL_LEN_EPS * SMALL_LEN_EPS),
-                        select(vec3<f32>(0.0), axis0 - db * (dot(axis0, db) / db2), db2 > SMALL_LEN_EPS * SMALL_LEN_EPS),
-                    );
-                    for (var a = 0u; a < 7u; a = a + 1u) {
-                        let cand = certifyEE(axes[a], a0, a1, b0, b1);
+                    var cand = certifyEE(featureCross(db, da), a0, a1, b0, b1);
+                    if (cand.ok && cand.gap > best.gap) { best = cand; }
+                    cand = certifyEE(a0 - closestOnSeg(a0, b0, b1), a0, a1, b0, b1);
+                    if (cand.ok && cand.gap > best.gap) { best = cand; }
+                    cand = certifyEE(a1 - closestOnSeg(a1, b0, b1), a0, a1, b0, b1);
+                    if (cand.ok && cand.gap > best.gap) { best = cand; }
+                    cand = certifyEE(closestOnSeg(b0, a0, a1) - b0, a0, a1, b0, b1);
+                    if (cand.ok && cand.gap > best.gap) { best = cand; }
+                    cand = certifyEE(closestOnSeg(b1, a0, a1) - b1, a0, a1, b0, b1);
+                    if (cand.ok && cand.gap > best.gap) { best = cand; }
+                    if (da2 > SMALL_LEN_EPS * SMALL_LEN_EPS) {
+                        cand = certifyEE(axis0 - da * (dot(axis0, da) / da2), a0, a1, b0, b1);
+                        if (cand.ok && cand.gap > best.gap) { best = cand; }
+                    }
+                    if (db2 > SMALL_LEN_EPS * SMALL_LEN_EPS) {
+                        cand = certifyEE(axis0 - db * (dot(axis0, db) / db2), a0, a1, b0, b1);
                         if (cand.ok && cand.gap > best.gap) { best = cand; }
                     }
                 }
@@ -1597,16 +2268,18 @@ fn bp_dat_trunc_vtee(
 }
 
 // =========================================================================
-// 6. Predictor Init + DAT Commit & Two-Level Ball-Budget Check (6 storage bufs)
+// 6. DAT Commit & Two-Level Ball-Budget Check (5 storage bufs)
+//    Plus Fused Last-Iteration Commit + FinishStep (6 storage bufs)
 // =========================================================================
 
 @group(0) @binding(0) var<uniform> cm_u: BpUniforms;
-@group(0) @binding(1) var<storage, read> cm_target: array<f32>;
-@group(0) @binding(2) var<storage, read_write> cm_cand: array<f32>;
-@group(0) @binding(3) var<storage, read_write> cm_disp: array<f32>;
-@group(0) @binding(4) var<storage, read_write> cm_frac: array<atomic<u32>>;
-@group(0) @binding(5) var<storage, read> cm_ref: array<f32>;
-@group(0) @binding(6) var<storage, read_write> cm_meta: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read_write> cm_cand: array<f32>;
+@group(0) @binding(2) var<storage, read> cm_disp: array<f32>;
+@group(0) @binding(3) var<storage, read_write> cm_frac: array<u32>;
+@group(0) @binding(4) var<storage, read> cm_ref: array<f32>;
+@group(0) @binding(5) var<storage, read_write> cm_meta: array<atomic<u32>>;
+
+var<workgroup> cm_wgFlags: atomic<u32>;
 
 fn ballBudget(pt: vec3<f32>, dir: vec3<f32>, ctr: vec3<f32>, radius: f32) -> f32 {
     let off = pt - ctr;
@@ -1620,55 +2293,139 @@ fn ballBudget(pt: vec3<f32>, dir: vec3<f32>, ctr: vec3<f32>, radius: f32) -> f32
     return clamp(root, 0.0, 1.0);
 }
 
+// Exact CUDA dat_apply_kernel: applies planar frac, clamps by outerRef & subRef ball budgets,
+// and coalesces M_NEED_OUTER / M_NEED_NB into at most one global store per workgroup.
+@compute @workgroup_size(64)
+fn bp_commit_and_check(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>
+) {
+    let lid = lid_v.x;
+    if (lid == 0u) { atomicStore(&cm_wgFlags, 0u); }
+    workgroupBarrier();
+
+    let i = gid.x;
+    let V = cm_u.V;
+    let ovfStep = atomicLoad(&cm_meta[M_OVF_STEP]) != 0u;
+    if (i < V) {
+        let cur = ldV3_rw(&cm_cand, i);
+        let fPlanar = bitcast<f32>(cm_frac[i]);
+        let dir = ldV3_ro(&cm_disp, i) * fPlanar;
+
+        let oref = ldV3_ro(&cm_ref, i);
+        let sref = ldV3_ro(&cm_ref, 2u * V + i);
+        let rSub = cm_ref[V * 12u + i];
+        let rOut = cm_ref[V * 13u + i];
+
+        let bo = select(ballBudget(cur, dir, oref, rOut), 0.0, ovfStep);
+        let bi = select(ballBudget(cur, dir, sref, rSub), 0.0, ovfStep);
+        let b = min(bo, bi);
+        let nxt = cur + dir * b;
+        stV3(&cm_cand, i, nxt);
+        // Record ball-budget clamp factor for Pass 2 so DAT-stopped vertices (b == 1) are not re-pushed.
+        cm_frac[i] = bitcast<u32>(b);
+
+        let outLim = rOut * (1.0 - 1.0e-5);
+        let subLim = rSub * (1.0 - 1.0e-5);
+        let dOut = nxt - oref;
+        let dSub = nxt - sref;
+        if (ovfStep || bo < 1.0 || dot(dOut, dOut) >= outLim * outLim) {
+            atomicOr(&cm_wgFlags, 1u);
+        } else if (bi < 1.0 || dot(dSub, dSub) >= subLim * subLim) {
+            atomicOr(&cm_wgFlags, 2u);
+        }
+        if (!ovfStep && b < 0.999) {
+            let rem = dir * (1.0 - b);
+            // Trigger conditional Pass 2 when > 1.0 mm of predictor motion was ball-clamped
+            // (preserves momentum on fast drag / free-fall without firing on minor slow-motion grazes)
+            if (dot(rem, rem) > 1.0e-6) {
+                atomicOr(&cm_wgFlags, 4u);
+            }
+        }
+    }
+
+    workgroupBarrier();
+    if (lid == 0u) {
+        let f = atomicLoad(&cm_wgFlags);
+        if ((f & 1u) != 0u) { atomicStore(&cm_meta[M_NEED_OUTER], 1u); }
+        if ((f & 2u) != 0u) { atomicStore(&cm_meta[M_NEED_NB], 1u); }
+        if ((f & 4u) != 0u) { atomicStore(&cm_meta[M_PRED_ACTIVE], 1u); }
+    }
+}
+
+// Re-initializes remaining predictor displacement for conditional Pass 2 (0 workgroups when idle).
+@group(0) @binding(0) var<uniform> pi_u: BpUniforms;
+@group(0) @binding(1) var<storage, read> pi_cand: array<f32>;
+@group(0) @binding(2) var<storage, read> pi_stepAux: array<f32>;
+@group(0) @binding(3) var<storage, read_write> pi_disp: array<f32>;
+@group(0) @binding(4) var<storage, read_write> pi_frac: array<u32>;
+
 @compute @workgroup_size(64)
 fn bp_pred_init_disp(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
-    if (i == 0u) {
-        atomicStore(&cm_meta[M_PRED_ACTIVE], 0u);
-    }
-    let V = cm_u.V;
+    let V = pi_u.V;
     if (i >= V) { return; }
-    let cur = ldV3_rw(&cm_cand, i);
-    let tgt = ldV3_ro(&cm_target, i) - vec3<f32>(0.0, cm_u.gravDisp, 0.0);
-    stV3(&cm_disp, i, tgt - cur);
-    atomicStore(&cm_frac[i], bitcast<u32>(1.0f));
+    let prevB = bitcast<f32>(pi_frac[i]);
+    pi_frac[i] = bitcast<u32>(1.0f);
+    if (prevB >= 0.999) {
+        stV3(&pi_disp, i, vec3<f32>(0.0));
+        return;
+    }
+    let cur = ldV3_ro(&pi_cand, i);
+    let o = 5u * V + i * 12u + 3u;
+    let inert = vec3<f32>(pi_stepAux[o], pi_stepAux[o + 1u], pi_stepAux[o + 2u]);
+    let tgt = inert - vec3<f32>(0.0, pi_u.gravDisp, 0.0);
+    stV3(&pi_disp, i, tgt - cur);
 }
 
-// Exact CUDA dat_apply_kernel: applies planar frac, then clamps by BOTH outerRef & subRef ball budgets!
+@group(0) @binding(0) var<uniform> cf_u: SimUniforms;
+@group(0) @binding(1) var<storage, read_write> cf_pos: array<f32>;
+@group(0) @binding(2) var<storage, read_write> cf_vel: array<f32>;
+@group(0) @binding(3) var<storage, read> cf_cand: array<f32>;
+@group(0) @binding(4) var<storage, read_write> cf_disp: array<f32>;
+@group(0) @binding(5) var<storage, read> cf_frac: array<u32>;
+@group(0) @binding(6) var<storage, read> cf_ref: array<f32>;
+@group(0) @binding(7) var<storage, read> cf_meta: array<u32>;
+
+// Fuses the last L-BFGS iteration's DAT commit with nedo.pFinishStep (vel + reversal damping + pos update).
 @compute @workgroup_size(64)
-fn bp_commit_and_check(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn bp_commit_and_finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
-    let V = cm_u.V;
+    let V = cf_u.vertexCount;
     if (i >= V) { return; }
-    let cur = ldV3_rw(&cm_cand, i);
-    let fPlanar = bitcast<f32>(atomicLoad(&cm_frac[i]));
-    let dir = ldV3_rw(&cm_disp, i) * fPlanar;
 
-    let oref = ldV3_ro(&cm_ref, i);
-    let sref = ldV3_ro(&cm_ref, 2u * V + i);
-    let rSub = cm_ref[V * 12u + i];
+    let cur = ldV3_ro(&cf_cand, i);
+    let fPlanar = bitcast<f32>(cf_frac[i]);
+    let dir = ldV3_rw(&cf_disp, i) * fPlanar;
 
-    let bo = ballBudget(cur, dir, oref, cm_u.datRadius);
-    let bi = ballBudget(cur, dir, sref, rSub);
-    let b = min(bo, bi);
-    let nxt = cur + dir * b;
-    stV3(&cm_cand, i, nxt);
+    let oref = ldV3_ro(&cf_ref, i);
+    let sref = ldV3_ro(&cf_ref, 2u * V + i);
+    let rSub = cf_ref[V * 12u + i];
+    let rOut = cf_ref[V * 13u + i];
 
-    let outLim = cm_u.datRadius * (1.0 - 1.0e-5);
-    let subLim = rSub * (1.0 - 1.0e-5);
-    let dOut = nxt - oref;
-    let dSub = nxt - sref;
-    if (bo < 1.0 || dot(dOut, dOut) >= outLim * outLim) {
-        atomicStore(&cm_meta[M_NEED_OUTER], 1u);
-    } else if (bi < 1.0 || dot(dSub, dSub) >= subLim * subLim) {
-        atomicStore(&cm_meta[M_NEED_NB], 1u);
-    }
+    let ovfStep = cf_meta[M_OVF_STEP] != 0u;
+    let bo = select(ballBudget(cur, dir, oref, rOut), 0.0, ovfStep);
+    let bi = select(ballBudget(cur, dir, sref, rSub), 0.0, ovfStep);
+    let newX = cur + dir * min(bo, bi);
 
-    // Track whether predictor still has remaining distance blocked only by ball budget
-    if (b < 0.999) {
-        let rem = (ldV3_ro(&cm_target, i) - vec3<f32>(0.0, cm_u.gravDisp, 0.0)) - nxt;
-        if (dot(rem, rem) > 1.0e-10) {
-            atomicStore(&cm_meta[M_PRED_ACTIVE], 1u);
+    let oldX = ldV3_rw(&cf_pos, i);
+    let prevV = ldV3_rw(&cf_vel, i);
+    var newV = (newX - oldX) / cf_u.dt;
+
+    if (cf_u.relDamping > 0.0) {
+        let newSq = dot(newV, newV);
+        let prevSq = dot(prevV, prevV);
+        if (newSq > 1.0e-12 && prevSq > 1.0e-12) {
+            let cosAngle = dot(newV, prevV) * inverseSqrt(newSq * prevSq);
+            let rev = max(0.0, -cosAngle);
+            newV *= 1.0 - min(0.45, cf_u.relDamping * 2.5) * rev;
         }
     }
+
+    stV3(&cf_vel, i, newV);
+    if (cf_u.relDamping > 0.0 || cf_u.sleepSpeed > 0.0) {
+        // nedo.pDampVelocity reads rawVel from displacementBuf
+        stV3(&cf_disp, i, newV);
+    }
+    stV3(&cf_pos, i, newX);
 }
