@@ -1,5 +1,6 @@
 #pragma once
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cstdint>
 #include <cmath>
 
@@ -64,28 +65,43 @@ __device__ __forceinline__ void st_vec3_i32w(Vec3* ptr, int i, const Vec3& v, in
     reinterpret_cast<float4*>(ptr)[i] = make_float4(v.x, v.y, v.z, __int_as_float(w_i32));
 }
 
-// 32-byte AABB6: two coalesced coherent float4 loads (lo.xyz + r, hi.xyz + pad)
+// 16-byte conservative FP16 AABB6: single 128-bit LDG.128 load!
+// Hardware __float2half_rd (lo) / __float2half_ru (hi) guarantees zero false negatives.
 struct alignas(16) AABB6 {
-    float lx, ly, lz, r;
-    float hx, hy, hz, _pad;
+    uint32_t lo_xy;   // half2(lx_rd, ly_rd)
+    uint32_t lz_hx;   // half2(lz_rd, hx_ru)
+    uint32_t hi_yz;   // half2(hy_ru, hz_ru)
+    float r;          // exact FP32 radius / extra margin
 };
 
+__device__ __forceinline__ void unpack_aabb6_u4(uint4 raw, float4& lo_r, float4& hi_p) {
+    float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+    float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+    float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+    lo_r = make_float4(f0.x, f0.y, f1.x, __uint_as_float(raw.w));
+    hi_p = make_float4(f1.y, f2.x, f2.y, 0.0f);
+}
+
 __device__ __forceinline__ void ld_aabb6(const AABB6* ptr, int i, float4& lo_r, float4& hi_p) {
-    const float4* p = reinterpret_cast<const float4*>(ptr + i);
-    lo_r = p[0];
-    hi_p = p[1];
+    uint4 raw = reinterpret_cast<const uint4*>(ptr)[i];
+    unpack_aabb6_u4(raw, lo_r, hi_p);
 }
 
 __device__ __forceinline__ void ld_aabb6_ro(const AABB6* ptr, int i, float4& lo_r, float4& hi_p) {
-    const float4* p = reinterpret_cast<const float4*>(ptr + i);
-    lo_r = __ldg(p);
-    hi_p = __ldg(p + 1);
+    uint4 raw = __ldg(reinterpret_cast<const uint4*>(ptr) + i);
+    unpack_aabb6_u4(raw, lo_r, hi_p);
 }
 
 __device__ __forceinline__ void st_aabb6(AABB6* ptr, int i, float lx, float ly, float lz, float r, float hx, float hy, float hz) {
-    float4* p = reinterpret_cast<float4*>(ptr + i);
-    p[0] = make_float4(lx, ly, lz, r);
-    p[1] = make_float4(hx, hy, hz, 0.0f);
+    __half2 h0 = __halves2half2(__float2half_rd(lx), __float2half_rd(ly));
+    __half2 h1 = __halves2half2(__float2half_rd(lz), __float2half_ru(hx));
+    __half2 h2 = __halves2half2(__float2half_ru(hy), __float2half_ru(hz));
+    uint4 raw;
+    raw.x = *reinterpret_cast<const uint32_t*>(&h0);
+    raw.y = *reinterpret_cast<const uint32_t*>(&h1);
+    raw.z = *reinterpret_cast<const uint32_t*>(&h2);
+    raw.w = __float_as_uint(r);
+    reinterpret_cast<uint4*>(ptr)[i] = raw;
 }
 
 __device__ __forceinline__ bool aabb6_overlap(const float4& alo, const float4& ahi, const float4& blo, const float4& bhi) {

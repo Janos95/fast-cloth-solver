@@ -49,6 +49,18 @@ struct HashSlotScratch {
     float* inv_cell;
 };
 
+struct alignas(8) S2Entry {
+    int32_t col;
+    float w;
+};
+
+struct alignas(16) InvGTil {
+    float gx, gy, gz, _pad;
+    float i00, i11, i22, i01;
+    float i02, i12, t00, t11;
+    float t22, t01, t02, t12;
+};
+
 struct EngineState {
     int V, F, E, H;
     int n_body_comps;
@@ -79,8 +91,8 @@ struct EngineState {
     const int32_t* hinges;        // 4*H
     const float* bend_weight;     // H
     const int32_t* edges;         // 2*E
-    const int32_t* adj_off;       // V + 1 (symmetric free-DOF 1-ring mesh CSR)
-    const int32_t* adj_nbr;       // nnz
+    const int32_t* s2_off;        // V + 1 (pre-squared symmetric free-DOF S^2 CSR)
+    const S2Entry* s2_entries;    // nnz (8B coalesced {col, w})
     float* static_h;              // V (mutable at init/set_tets)
     const int32_t* vt_filt_off;
     const int32_t* vt_filt_tgt;
@@ -145,17 +157,11 @@ struct EngineState {
     float* se3_buf;               // [0..5]=means(6), [6..14]=H(9)
     float* se3_fbuf;              // [0..8]=R(9), [9..14]=lo/hi(6), [15]=cur_max2, [16]=se3_p0_max2, [17]=se3_both_max2
 
-    // L-BFGS (M=6) + Two-Level Additive SPD Preconditioner scratch (FP32)
-    Vec3* s_buf;                  // 6*V
-    Vec3* y_buf;                  // 6*V
-    Vec3* y_til_buf;              // 6*V (S^p y)
-    Vec3* x_prev;                 // V
-    Vec3* g_prev;                 // V
-    Vec3* g_til_prev;             // V (S^p g_prev)
-    Vec3* tl_buf_a;               // V (smooth scratch / zOut)
-    Vec3* tl_buf_b;               // V (gTil = S^p g / smooth scratch)
-    float* tl_hdiag_a;            // 6*V (smooth hdiag scratch)
-    float* tl_hdiag_b;            // 6*V (hdiagTil = S^p hdiag)
+    // L-BFGS (M=6) + Two-Level Additive SPD Preconditioner scratch (FP32, interleaved!)
+    Vec3* hist_prev;              // 3*V: [x_prev, g_prev, g_til_prev] contiguous per vert
+    Vec3* hist_slots;             // 6*3*V: per slot a, [s, y, y_til] contiguous per vert
+    InvGTil* inv_gtil;            // V: 64B cache-line [gTil, P^{-1}, (S^2 P)^{-1}]
+    Vec3* tl_buf_a;               // V (z_out)
     float* lbfgs_partials;        // n_lbfgs_blocks * 64
     int32_t* lbfgs_si;            // 16: [0]=iter, [1]=count, [2..7]=order, [8]=write_slot
     float* lbfgs_sf;              // 64: [0]=step_scale, [1..36]=SY(6x6)
@@ -503,7 +509,7 @@ void nb_prep_build_kernel(EngineState S, const Vec3* c_pos) {
         S.sub_counts[2] = 0; S.sub_counts[3] = 0;
     }
     if (i < S.V) {
-        float min_r = fminf(0.0015f, S.dat_radius);
+        float min_r = fminf(0.0018f, S.dat_radius);
         Vec3 cp = ld_vec3(c_pos, i);
         st_vec3(S.sub_ref, i, cp);
         st_vec3(S.sub_ref_base, i, cp);
@@ -577,7 +583,7 @@ void nb_compact_vt_kernel(EngineState S) {
             float4 flo, fhi;
             ld_aabb6_ro(S.nb_f, f, flo, fhi);
             float m_dat = __ldg(S.r_v + v) + flo.w + 1.0e-4f;
-            float m_grad = m_dat + S.cloth_radius;
+            float m_grad = m_dat + S.cloth_radius * 1.05f;
             if (aabb6_point_dist_sq(flo, fhi, pv) <= m_grad * m_grad) {
                 Vec3 a = ld_vec3_ro(S.sub_ref, __ldg(S.faces + 3*f));
                 Vec3 b = ld_vec3_ro(S.sub_ref, __ldg(S.faces + 3*f + 1));
@@ -625,7 +631,7 @@ void nb_compact_ee_kernel(EngineState S) {
             ld_aabb6_ro(S.nb_e, ea, alo, ahi);
             ld_aabb6_ro(S.nb_e, eb, blo, bhi);
             float m_dat = alo.w + blo.w + 1.0e-4f;
-            float m_grad = m_dat + S.cloth_radius;
+            float m_grad = m_dat + S.cloth_radius * 1.05f;
             if (aabb6_dist_sq(alo, ahi, blo, bhi) <= m_grad * m_grad) {
                 Vec3 a0 = ld_vec3_ro(S.sub_ref, __ldg(S.edges + 2*ea));
                 Vec3 a1 = ld_vec3_ro(S.sub_ref, __ldg(S.edges + 2*ea + 1));
@@ -870,25 +876,37 @@ __device__ __forceinline__ void emit_contact_dev(
     float w0, float w1, float w2, float w3
 ) {
     float dist = sqrtf(dist_sq);
-    if (!isfinite(dist) || dist >= S.cloth_radius || dist <= 0.0f) return;
-    float load;
-    contact_potential(dist, S.cloth_radius, S.cloth_stiffness, load);
+    float r = S.cloth_radius;
+    float rH = r * 1.05f;
+    if (!isfinite(dist) || dist >= rH || dist <= 0.0f) return;
     Vec3 n = sep * (1.0f / dist);
-    Vec3 rel = (ld_vec3(x, id0) - ld_vec3(S.pos, id0)) * w0
-             + (ld_vec3(x, id1) - ld_vec3(S.pos, id1)) * w1
-             + (ld_vec3(x, id2) - ld_vec3(S.pos, id2)) * w2
-             + (ld_vec3(x, id3) - ld_vec3(S.pos, id3)) * w3;
-    Vec3 sgrad = friction_grad(rel, n, S.cloth_friction * load, S.fric_eps);
-    Vec3 force = sgrad - n * load;
-    float pen = fmaxf(S.cloth_radius - dist, 0.0f);
-    float kn = 2.0f * S.cloth_stiffness * (pen / S.cloth_radius);
-    Sym3 hc = friction_hessian(rel, n, S.cloth_friction * load, S.fric_eps);
-    hc.add_outer(n, kn);
+    Vec3 rel = (ld_vec3_ro(x, id0) - ld_vec3_ro(S.pos, id0)) * w0
+             + (ld_vec3_ro(x, id1) - ld_vec3_ro(S.pos, id1)) * w1
+             + (ld_vec3_ro(x, id2) - ld_vec3_ro(S.pos, id2)) * w2
+             + (ld_vec3_ro(x, id3) - ld_vec3_ro(S.pos, id3)) * w3;
+    // Continuous 5% proximity Hessian shell (exact energy/gradient stays strictly d < r)
+    float pad = fminf(rH - r, 0.5f * length(rel));
+    float pen_eff = (r + pad) - dist;
+    if (dist >= r && pen_eff <= 0.005f * r) return;
 
-    atomicAddVec3(S.grad, id0, force * w0); atomicAddSym3(S.hdiag, id0, hc, w0 * w0);
-    atomicAddVec3(S.grad, id1, force * w1); atomicAddSym3(S.hdiag, id1, hc, w1 * w1);
-    atomicAddVec3(S.grad, id2, force * w2); atomicAddSym3(S.hdiag, id2, hc, w2 * w2);
-    atomicAddVec3(S.grad, id3, force * w3); atomicAddSym3(S.hdiag, id3, hc, w3 * w3);
+    float kn = 2.0f * S.cloth_stiffness * (pen_eff / r);
+    Sym3 hc(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    if (dist < r) {
+        float load;
+        contact_potential(dist, r, S.cloth_stiffness, load);
+        Vec3 sgrad = friction_grad(rel, n, S.cloth_friction * load, S.fric_eps);
+        Vec3 force = sgrad - n * load;
+        hc = friction_hessian(rel, n, S.cloth_friction * load, S.fric_eps);
+        atomicAddVec3(S.grad, id0, force * w0);
+        atomicAddVec3(S.grad, id1, force * w1);
+        atomicAddVec3(S.grad, id2, force * w2);
+        atomicAddVec3(S.grad, id3, force * w3);
+    }
+    hc.add_outer(n, kn);
+    atomicAddSym3(S.hdiag, id0, hc, w0 * w0);
+    atomicAddSym3(S.hdiag, id1, hc, w1 * w1);
+    atomicAddSym3(S.hdiag, id2, hc, w2 * w2);
+    atomicAddSym3(S.hdiag, id3, hc, w3 * w3);
 }
 
 __global__ __launch_bounds__(256, 4)
@@ -929,7 +947,7 @@ __global__ __launch_bounds__(256, 4)
 void build_contact_aabbs_kernel(EngineState S) {
     if (S.cloth_stiffness <= 0.0f) return;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    float rad = S.cloth_radius;
+    float rad = S.cloth_radius * 1.05f;
     if (idx < S.F) {
         if (S.sub_counts[2] > 0) {
             Vec3 a = ld_vec3(S.cand, S.faces[3*idx]);
@@ -1118,7 +1136,8 @@ void cloth_vt_grad_kernel(EngineState S) {
     if (n_gvt <= 0) return;
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     int stride = gridDim.x * blockDim.x;
-    float r2 = S.cloth_radius * S.cloth_radius;
+    float rH = S.cloth_radius * 1.05f;
+    float r2 = rH * rH;
     for (int k = tid; k < n_gvt; k += stride) {
         PairI32 pr = S.grad_vt[k];
         int v = pr.a, f = pr.b;
@@ -1144,7 +1163,8 @@ void cloth_ee_grad_kernel(EngineState S) {
     if (n_gee <= 0) return;
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     int stride = gridDim.x * blockDim.x;
-    float r2 = S.cloth_radius * S.cloth_radius;
+    float rH = S.cloth_radius * 1.05f;
+    float r2 = rH * rH;
     for (int k = tid; k < n_gee; k += stride) {
         PairI32 pr = S.grad_ee[k];
         int ea = pr.a, eb = pr.b;
@@ -1167,86 +1187,81 @@ void cloth_ee_grad_kernel(EngineState S) {
 }
 
 // =========================================================================
-// Two-Level Additive SPD Preconditioned L-BFGS (M = 6)
-//   M^{-1} = c0 * P^{-1} + c1 * S^2 * P^{-1} * S^2
-//   (S v)_i = v_i + sum_{j in N_free(i)} (w / max(deg_i, deg_j)) * (v_j - v_i)
+// Two-Level Additive SPD Preconditioned L-BFGS (M = 6) via Static S^2 CSR
+//   M^{-1} = c0 * P^{-1} + c1 * S^2 * (S^2 P)^{-1} * S^2
+//   s2_entries: 8B coalesced {col: int32, w: f32} (safe for V > 65,535!)
+//   inv_gtil:   64B cache line [gTil(3), 0, P^{-1}(6), (S^2 P)^{-1}(6)]
+//   hist_prev:  contiguous [x_prev, g_prev, g_til_prev] per vert
+//   hist_slots: contiguous [s, y, y_til] per (slot, vert)
 // =========================================================================
 
-__device__ __forceinline__ Vec3 tl_smooth_at(const EngineState& S, const Vec3* in, int i) {
-    Vec3 vi = ld_vec3_ro(in, i);
-    float w = S.tl_w;
-    if (w <= 0.0f) return vi;
-    int beg = __ldg(S.adj_off + i);
-    int end = __ldg(S.adj_off + i + 1);
-    float di = (float)(end - beg);
-    Vec3 acc = vi;
+__device__ __forceinline__ Vec3 tl_smooth2_vec_at(const EngineState& S, const Vec3* in, int i) {
+    int beg = __ldg(S.s2_off + i);
+    int end = __ldg(S.s2_off + i + 1);
+    const uint2* ent = reinterpret_cast<const uint2*>(S.s2_entries);
+    Vec3 acc(0.0f);
     for (int k = beg; k < end; ++k) {
-        int j = __ldg(S.adj_nbr + k);
-        float dj = (float)(__ldg(S.adj_off + j + 1) - __ldg(S.adj_off + j));
-        float cij = w / fmaxf(di, dj);
-        Vec3 vj = ld_vec3_ro(in, j);
-        acc += (vj - vi) * cij;
+        uint2 raw = __ldg(ent + k);
+        acc += ld_vec3_ro(in, (int)raw.x) * __uint_as_float(raw.y);
     }
     return acc;
 }
 
-__global__ __launch_bounds__(256, 4)
-void tl_smooth_gh_step_kernel(
-    EngineState S, const Vec3* g_in, const float* h_in, Vec3* g_out, float* h_out
-) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= S.V) return;
-    Sym3 hi = ld_sym3(h_in, i);
-    if (S.pinned[i] != 0) {
-        st_vec3(g_out, i, Vec3(0.0f));
-        st_sym3(h_out, i, hi);
-        return;
-    }
-    Vec3 gi = ld_vec3_ro(g_in, i);
-    float w = S.tl_w;
-    if (w <= 0.0f) {
-        st_vec3(g_out, i, gi);
-        st_sym3(h_out, i, hi);
-        return;
-    }
-    int beg = __ldg(S.adj_off + i);
-    int end = __ldg(S.adj_off + i + 1);
-    float di = (float)(end - beg);
-    Vec3 g_acc = gi;
-    Sym3 h_acc = hi;
-    for (int k = beg; k < end; ++k) {
-        int j = __ldg(S.adj_nbr + k);
-        float dj = (float)(__ldg(S.adj_off + j + 1) - __ldg(S.adj_off + j));
-        float cij = w / fmaxf(di, dj);
-        Vec3 gj = ld_vec3_ro(g_in, j);
-        g_acc += (gj - gi) * cij;
-        Sym3 hj = ld_sym3(h_in, j);
-        h_acc.h00 += (hj.h00 - hi.h00) * cij;
-        h_acc.h11 += (hj.h11 - hi.h11) * cij;
-        h_acc.h22 += (hj.h22 - hi.h22) * cij;
-        h_acc.h01 += (hj.h01 - hi.h01) * cij;
-        h_acc.h02 += (hj.h02 - hi.h02) * cij;
-        h_acc.h12 += (hj.h12 - hi.h12) * cij;
-    }
-    st_vec3(g_out, i, g_acc);
-    st_sym3(h_out, i, h_acc);
+__device__ __forceinline__ void st_inv_gtil(InvGTil* dst, int i, const Vec3& gt, const Sym3& inv, const Sym3& inv_til) {
+    float4* p = reinterpret_cast<float4*>(dst + i);
+    p[0] = make_float4(gt.x, gt.y, gt.z, 0.0f);
+    p[1] = make_float4(inv.h00, inv.h11, inv.h22, inv.h01);
+    p[2] = make_float4(inv.h02, inv.h12, inv_til.h00, inv_til.h11);
+    p[3] = make_float4(inv_til.h22, inv_til.h01, inv_til.h02, inv_til.h12);
 }
 
-__global__ __launch_bounds__(256, 4)
-void tl_smooth_step_kernel(EngineState S, const Vec3* in, Vec3* out) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= S.V) return;
-    if (S.pinned[i] != 0) {
-        st_vec3(out, i, Vec3(0.0f));
-        return;
-    }
-    st_vec3(out, i, tl_smooth_at(S, in, i));
+__device__ __forceinline__ void ld_inv_gtil_ro(const InvGTil* src, int i, Vec3& gt, Sym3& inv, Sym3& inv_til) {
+    const float4* p = reinterpret_cast<const float4*>(src + i);
+    float4 f0 = __ldg(p + 0);
+    float4 f1 = __ldg(p + 1);
+    float4 f2 = __ldg(p + 2);
+    float4 f3 = __ldg(p + 3);
+    gt = {f0.x, f0.y, f0.z};
+    inv = {f1.x, f1.y, f1.z, f1.w, f2.x, f2.y};
+    inv_til = {f2.z, f2.w, f3.x, f3.y, f3.z, f3.w};
 }
 
+// Fused S^2(g, P) + pre-invert P^{-1} & (S^2 P)^{-1} + 58-dot L-BFGS reduce!
+// On iter 0 (lbfgs_si[0] == 0): computes & stores InvGTil[i] then returns immediately.
 __global__ __launch_bounds__(256, 4)
-void cblbfgs_reduce_kernel(EngineState S) {
-    if (S.lbfgs_si[0] == 0) return;
+void cblbfgs_smooth2_reduce_kernel(EngineState S) {
     const int i = blockIdx.x * 256 + threadIdx.x;
+    const int iter0 = (S.lbfgs_si[0] == 0) ? 1 : 0;
+    const bool active = (i < S.V && S.pinned[i] == 0);
+
+    Vec3 gi(0.0f), gti(0.0f);
+    Sym3 hi(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    Sym3 inv(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    Sym3 inv_til(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+
+    if (active) {
+        Sym3 hti(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        int beg = __ldg(S.s2_off + i);
+        int end = __ldg(S.s2_off + i + 1);
+        const uint2* ent = reinterpret_cast<const uint2*>(S.s2_entries);
+        for (int k = beg; k < end; ++k) {
+            uint2 raw = __ldg(ent + k);
+            int col = (int)raw.x;
+            float w = __uint_as_float(raw.y);
+            gti += ld_vec3_ro(S.grad, col) * w;
+            Sym3 hj = ld_sym3(S.hdiag, col);
+            hti.h00 += hj.h00 * w; hti.h11 += hj.h11 * w; hti.h22 += hj.h22 * w;
+            hti.h01 += hj.h01 * w; hti.h02 += hj.h02 * w; hti.h12 += hj.h12 * w;
+        }
+        gi = ld_vec3_ro(S.grad, i);
+        hi = ld_sym3(S.hdiag, i);
+        inv_sym3(hi, inv);
+        inv_sym3(hti, inv_til);
+        st_inv_gtil(S.inv_gtil, i, gti, inv, inv_til);
+    }
+
+    if (iter0) return;
+
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5; // 0..7
     const int count = S.lbfgs_si[1];
@@ -1260,23 +1275,15 @@ void cblbfgs_reduce_kernel(EngineState S) {
     }
     __syncthreads();
 
-    bool active = (i < S.V && S.pinned[i] == 0);
-    Vec3 gi(0.0f), gti(0.0f), sn(0.0f), gp(0.0f), yn(0.0f), ytn(0.0f);
+    Vec3 sn(0.0f), gp(0.0f), yn(0.0f), ytn(0.0f);
     Vec3 pg(0.0f), pgt(0.0f), ms(0.0f), pyn(0.0f), pytn(0.0f);
-    Sym3 inv(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-    Sym3 inv_til(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
     if (active) {
         Vec3 xi = ld_vec3_ro(S.cand, i);
-        gi = ld_vec3_ro(S.grad, i);
-        gti = ld_vec3_ro(S.tl_buf_b, i);
-        sn = xi - ld_vec3_ro(S.x_prev, i);
-        gp = ld_vec3_ro(S.g_prev, i);
+        const Vec3* prev = S.hist_prev + i * 3;
+        sn = xi - ld_vec3_ro(prev, 0);
+        gp = ld_vec3_ro(prev, 1);
         yn = gi - gp;
-        ytn = gti - ld_vec3_ro(S.g_til_prev, i);
-        Sym3 hi = ld_sym3(S.hdiag, i);
-        Sym3 hti = ld_sym3(S.tl_hdiag_b, i);
-        inv_sym3(hi, inv);
-        inv_sym3(hti, inv_til);
+        ytn = gti - ld_vec3_ro(prev, 2);
         pg = mul_sym3(inv, gi);
         pgt = mul_sym3(inv_til, gti);
         ms = mul_sym3(hi, sn);
@@ -1297,9 +1304,10 @@ void cblbfgs_reduce_kernel(EngineState S) {
     }
 
     for (int a = 0; a < count; ++a) {
-        Vec3 sa = active ? ld_vec3_ro(S.s_buf + a * S.V, i) : Vec3(0.0f);
-        Vec3 ya = active ? ld_vec3_ro(S.y_buf + a * S.V, i) : Vec3(0.0f);
-        Vec3 yta = active ? ld_vec3_ro(S.y_til_buf + a * S.V, i) : Vec3(0.0f);
+        const Vec3* sa_ptr = S.hist_slots + (a * S.V + i) * 3;
+        Vec3 sa = active ? ld_vec3_ro(sa_ptr, 0) : Vec3(0.0f);
+        Vec3 ya = active ? ld_vec3_ro(sa_ptr, 1) : Vec3(0.0f);
+        Vec3 yta = active ? ld_vec3_ro(sa_ptr, 2) : Vec3(0.0f);
         Vec3 pya = active ? mul_sym3(inv, ya) : Vec3(0.0f);
         Vec3 pyta = active ? mul_sym3(inv_til, yta) : Vec3(0.0f);
         float r0 = warp_sum_f(dot(sa, yn));
@@ -1315,8 +1323,9 @@ void cblbfgs_reduce_kernel(EngineState S) {
             smem[wid][31 + a] = r4;
         }
         for (int b = 0; b <= a; ++b) {
-            Vec3 yb = (b == a) ? ya : (active ? ld_vec3_ro(S.y_buf + b * S.V, i) : Vec3(0.0f));
-            Vec3 ytb = (b == a) ? yta : (active ? ld_vec3_ro(S.y_til_buf + b * S.V, i) : Vec3(0.0f));
+            const Vec3* sb_ptr = S.hist_slots + (b * S.V + i) * 3;
+            Vec3 yb = (b == a) ? ya : (active ? ld_vec3_ro(sb_ptr, 1) : Vec3(0.0f));
+            Vec3 ytb = (b == a) ? yta : (active ? ld_vec3_ro(sb_ptr, 2) : Vec3(0.0f));
             float r5 = warp_sum_f(c0 * dot(yb, pya) + c1 * dot(ytb, pyta));
             if (lane == 0) smem[wid][upper_tri_idx(b, a)] = r5;
         }
@@ -1518,20 +1527,27 @@ void cblbfgs_tl_apply_pre_kernel(EngineState S, int use_dat) {
 
     bool free_v = (S.pinned[i] == 0);
     Vec3 xi = ld_vec3_ro(S.cand, i);
-    Vec3 gi = free_v ? ld_vec3_ro(S.grad, i) : Vec3(0.0f);
-    Vec3 gti = free_v ? ld_vec3_ro(S.tl_buf_b, i) : Vec3(0.0f);
-
-    if (write_slot >= 0) {
-        Vec3 sn = free_v ? (xi - ld_vec3_ro(S.x_prev, i)) : Vec3(0.0f);
-        Vec3 yn = free_v ? (gi - ld_vec3_ro(S.g_prev, i)) : Vec3(0.0f);
-        Vec3 ytn = free_v ? (gti - ld_vec3_ro(S.g_til_prev, i)) : Vec3(0.0f);
-        st_vec3(S.s_buf + write_slot * S.V, i, sn);
-        st_vec3(S.y_buf + write_slot * S.V, i, yn);
-        st_vec3(S.y_til_buf + write_slot * S.V, i, ytn);
+    Vec3 gi(0.0f), gti(0.0f);
+    Sym3 inv(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    Sym3 inv_til(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    if (free_v) {
+        gi = ld_vec3_ro(S.grad, i);
+        ld_inv_gtil_ro(S.inv_gtil, i, gti, inv, inv_til);
     }
-    st_vec3(S.x_prev, i, xi);
-    st_vec3(S.g_prev, i, gi);
-    st_vec3(S.g_til_prev, i, gti);
+
+    Vec3* prev = S.hist_prev + i * 3;
+    if (write_slot >= 0) {
+        Vec3 sn = free_v ? (xi - ld_vec3_ro(prev, 0)) : Vec3(0.0f);
+        Vec3 yn = free_v ? (gi - ld_vec3_ro(prev, 1)) : Vec3(0.0f);
+        Vec3 ytn = free_v ? (gti - ld_vec3_ro(prev, 2)) : Vec3(0.0f);
+        Vec3* dst = S.hist_slots + (write_slot * S.V + i) * 3;
+        st_vec3(dst, 0, sn);
+        st_vec3(dst, 1, yn);
+        st_vec3(dst, 2, ytn);
+    }
+    st_vec3(prev, 0, xi);
+    st_vec3(prev, 1, gi);
+    st_vec3(prev, 2, gti);
 
     Vec3 z_out(0.0f), loc_sc(0.0f);
     if (free_v) {
@@ -1542,16 +1558,13 @@ void cblbfgs_tl_apply_pre_kernel(EngineState S, int use_dat) {
                 float cs = S.lbfgs_coeffs[slot];
                 float cy = S.lbfgs_coeffs[6 + slot];
                 if (cs != 0.0f || cy != 0.0f) {
-                    q += ld_vec3_ro(S.y_buf + slot * S.V, i) * cy;
-                    q_til += ld_vec3_ro(S.y_til_buf + slot * S.V, i) * cy;
-                    sc += ld_vec3_ro(S.s_buf + slot * S.V, i) * cs;
+                    const Vec3* sp = S.hist_slots + (slot * S.V + i) * 3;
+                    sc += ld_vec3_ro(sp, 0) * cs;
+                    q += ld_vec3_ro(sp, 1) * cy;
+                    q_til += ld_vec3_ro(sp, 2) * cy;
                 }
             }
         }
-        Sym3 hi = ld_sym3(S.hdiag, i), inv;
-        Sym3 hti = ld_sym3(S.tl_hdiag_b, i), inv_til;
-        inv_sym3(hi, inv);
-        inv_sym3(hti, inv_til);
         z_out = mul_sym3(inv_til, q_til) * (S.tl_c1 * gamma * neg_scale);
         loc_sc = (mul_sym3(inv, q) * (S.tl_c0 * gamma) + sc) * neg_scale;
     }
@@ -1560,7 +1573,7 @@ void cblbfgs_tl_apply_pre_kernel(EngineState S, int use_dat) {
 }
 
 __global__ __launch_bounds__(256, 4)
-void tl_smooth_post_nodat_kernel(
+void tl_smooth2_post_nodat_kernel(
     EngineState S, const StepRuntime* rt, cudaGraphConditionalHandle h_iter_while
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1571,7 +1584,7 @@ void tl_smooth_post_nodat_kernel(
         cudaGraphSetConditional(h_iter_while, stop ? 0u : 1u);
     }
     if (i >= S.V || S.pinned[i] != 0) return;
-    Vec3 u = tl_smooth_at(S, S.tl_buf_b, i) + ld_vec3_ro(S.dat_disp, i);
+    Vec3 u = tl_smooth2_vec_at(S, S.tl_buf_a, i) + ld_vec3_ro(S.dat_disp, i);
     float mvd = S.max_vert_disp;
     if (mvd > 0.0f) {
         float u2 = length_sq(u);
@@ -1582,12 +1595,12 @@ void tl_smooth_post_nodat_kernel(
 }
 
 __global__ __launch_bounds__(256, 4)
-void tl_smooth_post_dat_kernel(EngineState S) {
+void tl_smooth2_post_dat_kernel(EngineState S) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= S.V) return;
     Vec3 u(0.0f);
     if (S.pinned[i] == 0) {
-        u = tl_smooth_at(S, S.tl_buf_b, i) + ld_vec3_ro(S.dat_disp, i);
+        u = tl_smooth2_vec_at(S, S.tl_buf_a, i) + ld_vec3_ro(S.dat_disp, i);
         float mvd = S.max_vert_disp;
         if (mvd > 0.0f) {
             float u2 = length_sq(u);
@@ -1747,7 +1760,7 @@ public:
     std::vector<int32_t> h_edges;
     std::vector<uint8_t> h_pinned;
 
-    void build_and_upload_adj(const int32_t* tets, int n_tets) {
+    void build_and_upload_s2(const int32_t* tets, int n_tets) {
         int V = S.V;
         std::vector<std::vector<int32_t>> adj(V);
         auto add_edge = [&](int a, int b) {
@@ -1771,18 +1784,69 @@ public:
                 add_edge(i1, i2); add_edge(i1, i3); add_edge(i2, i3);
             }
         }
-        std::vector<int32_t> off(V + 1, 0);
-        std::vector<int32_t> nbr;
-        nbr.reserve((size_t)V * 8);
+        // Build 1-ring symmetric smoother S: (S v)_i = v_i + sum_{j in N_free(i)} (w / max(di, dj)) (v_j - v_i)
+        std::vector<int32_t> deg(V, 0);
         for (int i = 0; i < V; ++i) {
             auto& row = adj[i];
             std::sort(row.begin(), row.end());
             row.erase(std::unique(row.begin(), row.end()), row.end());
-            nbr.insert(nbr.end(), row.begin(), row.end());
-            off[i + 1] = (int32_t)nbr.size();
+            deg[i] = (int32_t)row.size();
         }
-        S.adj_off = d_upload(off.data(), off.size());
-        S.adj_nbr = d_upload(nbr.empty() ? nullptr : nbr.data(), std::max<size_t>(1, nbr.size()));
+        std::vector<int32_t> s1_off(V + 1, 0);
+        std::vector<S2Entry> s1_ent;
+        s1_ent.reserve((size_t)V * 10);
+        float w = S.tl_w;
+        for (int i = 0; i < V; ++i) {
+            s1_off[i] = (int32_t)s1_ent.size();
+            float di = (float)deg[i];
+            float diag = 1.0f;
+            if (w > 0.0f && (h_pinned.empty() || h_pinned[i] == 0)) {
+                for (int32_t j : adj[i]) {
+                    float cij = w / fmaxf(di, (float)deg[j]);
+                    s1_ent.push_back({j, cij});
+                    diag -= cij;
+                }
+            }
+            s1_ent.push_back({i, diag});
+        }
+        s1_off[V] = (int32_t)s1_ent.size();
+
+        // Pre-square S^2 into static CSR using O(nnz) timestamp accumulator (zero heap allocs/row!)
+        std::vector<int32_t> s2_off(V + 1, 0);
+        std::vector<S2Entry> s2_ent;
+        s2_ent.reserve((size_t)V * 24);
+        std::vector<int32_t> mark(V, -1);
+        std::vector<float> acc(V, 0.0f);
+        std::vector<int32_t> touched;
+        touched.reserve(128);
+
+        for (int i = 0; i < V; ++i) {
+            s2_off[i] = (int32_t)s2_ent.size();
+            touched.clear();
+            for (int ka = s1_off[i]; ka < s1_off[i + 1]; ++ka) {
+                int k = s1_ent[ka].col;
+                float wik = s1_ent[ka].w;
+                for (int kb = s1_off[k]; kb < s1_off[k + 1]; ++kb) {
+                    int j = s1_ent[kb].col;
+                    float prod = wik * s1_ent[kb].w;
+                    if (mark[j] != i) {
+                        mark[j] = i;
+                        acc[j] = prod;
+                        touched.push_back(j);
+                    } else {
+                        acc[j] += prod;
+                    }
+                }
+            }
+            std::sort(touched.begin(), touched.end());
+            for (int32_t j : touched) {
+                s2_ent.push_back({j, acc[j]});
+            }
+        }
+        s2_off[V] = (int32_t)s2_ent.size();
+
+        S.s2_off = d_upload(s2_off.data(), s2_off.size());
+        S.s2_entries = d_upload(s2_ent.empty() ? nullptr : s2_ent.data(), std::max<size_t>(1, s2_ent.size()));
     }
 
     template <typename T>
@@ -2187,17 +2251,14 @@ public:
                     }
                 }
 
-                // Two-Level Additive SPD Preconditioned L-BFGS (M = 6, p = 2)
+                // Two-Level Additive SPD Preconditioned L-BFGS (M = 6, static S^2 CSR — 4 kernels/iter!)
                 // M^{-1} = c0 * P^{-1} + c1 * S^2 * (S^2 P)^{-1} * S^2
-                tl_smooth_gh_step_kernel<<<vblk, 256, 0, sA>>>(S, S.grad, S.hdiag, S.tl_buf_a, S.tl_hdiag_a);
-                tl_smooth_gh_step_kernel<<<vblk, 256, 0, sA>>>(S, S.tl_buf_a, S.tl_hdiag_a, S.tl_buf_b, S.tl_hdiag_b);
-                cblbfgs_reduce_kernel<<<S.n_lbfgs_blocks, 256, 0, sA>>>(S);
+                cblbfgs_smooth2_reduce_kernel<<<S.n_lbfgs_blocks, 256, 0, sA>>>(S);
                 cblbfgs_finish_solve_kernel<<<1, 256, 0, sA>>>(S);
                 cblbfgs_tl_apply_pre_kernel<<<vblk, 256, 0, sA>>>(S, use_dat);
-                tl_smooth_step_kernel<<<vblk, 256, 0, sA>>>(S, S.tl_buf_a, S.tl_buf_b);
 
                 if (use_dat) {
-                    tl_smooth_post_dat_kernel<<<vblk, 256, 0, sA>>>(S);
+                    tl_smooth2_post_dat_kernel<<<vblk, 256, 0, sA>>>(S);
                     // Direct 2-stream DAT (ZERO conditional node flush; kernels early-return when count==0!)
                     CUDA_CHECK(cudaEventRecord(ev1, sA));
                     CUDA_CHECK(cudaStreamWaitEvent(sB, ev1, 0));
@@ -2215,7 +2276,7 @@ public:
                     dat_apply_kernel<<<vblk, 256, 0, sA>>>(S, S.cand, S.cand, 1, 0);
                     iter_post_dat_cond_kernel<<<1, 1, 0, sA>>>(S, d_rt, h_it_sw, h_iter_while);
                 } else {
-                    tl_smooth_post_nodat_kernel<<<vblk, 256, 0, sA>>>(S, d_rt, h_iter_while);
+                    tl_smooth2_post_nodat_kernel<<<vblk, 256, 0, sA>>>(S, d_rt, h_iter_while);
                 }
             });
 
@@ -2336,7 +2397,7 @@ public:
         h_edges.assign(e_idx, e_idx + 2 * e_cnt);
         if (v_pin) h_pinned.assign(v_pin, v_pin + v_cnt);
         else h_pinned.assign(v_cnt, 0);
-        build_and_upload_adj(nullptr, 0);
+        build_and_upload_s2(nullptr, 0);
 
         // Upload static cloth arrays
         S.mass = d_upload(v_mass, v_cnt);
@@ -2419,12 +2480,10 @@ public:
         S.dat_disp = d_alloc<Vec3>(v_cnt); S.fractions = d_alloc<float>(v_cnt);
         S.flags = d_alloc<int32_t>(8);
 
-        S.s_buf = d_alloc<Vec3>(6 * v_cnt); S.y_buf = d_alloc<Vec3>(6 * v_cnt);
-        S.y_til_buf = d_alloc<Vec3>(6 * v_cnt);
-        S.x_prev = d_alloc<Vec3>(v_cnt); S.g_prev = d_alloc<Vec3>(v_cnt);
-        S.g_til_prev = d_alloc<Vec3>(v_cnt);
-        S.tl_buf_a = d_alloc<Vec3>(v_cnt); S.tl_buf_b = d_alloc<Vec3>(v_cnt);
-        S.tl_hdiag_a = d_alloc<float>(6 * v_cnt); S.tl_hdiag_b = d_alloc<float>(6 * v_cnt);
+        S.hist_prev = d_alloc<Vec3>(3 * v_cnt);
+        S.hist_slots = d_alloc<Vec3>(6 * 3 * v_cnt);
+        S.inv_gtil = d_alloc<InvGTil>(v_cnt);
+        S.tl_buf_a = d_alloc<Vec3>(v_cnt);
         S.lbfgs_partials = d_alloc<float>(S.n_lbfgs_blocks * 64);
         S.lbfgs_si = d_alloc<int32_t>(16);
         S.lbfgs_sf = d_alloc<float>(64);
@@ -2509,7 +2568,7 @@ public:
             S.tets = d_upload(tets, 4 * n_tets);
             S.tet_dm_inv = d_upload(tet_dm_inv, 9 * n_tets);
             S.tet_vol = d_upload(tet_vol_scaled, n_tets);
-            build_and_upload_adj(tets, n_tets);
+            build_and_upload_s2(tets, n_tets);
 
             // Fold static rest-pose isotropic shear diagonal mu * ||w_a||^2 * vt into static_h!
             std::vector<float> sh = h_static_h;
