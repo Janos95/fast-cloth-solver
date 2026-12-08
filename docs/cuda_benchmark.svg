@@ -27,7 +27,7 @@
 
   <!-- Header -->
   <text x="28" y="34" fill="#f1f5f9" font-size="16" font-weight="700">CUDA Performance vs. Official NeDO (15 Benchmark Scenes)</text>
-  <text x="28" y="53" fill="#8b95a7" font-size="11.5">RTX 4070 Ti SUPER (sm_89) · Two-Level SPD CB-LBFGS · Pure GPU compute FPS (median of 3 runs, ovf = 0)</text>
+  <text x="28" y="53" fill="#8b95a7" font-size="11.5">RTX 4070 Ti SUPER (sm_89) · Two-Level SPD L-BFGS · Pure GPU compute FPS (median of 3 runs, ovf = 0)</text>
 
   <!-- Legend (top right) -->
   <rect x="615" y="22" width="10" height="10" rx="2.5" fill="#34d399"/>
