@@ -54,4 +54,7 @@ sv_path.write_text(sv)
 print("Patched module links cleanly.")
 PY
 
+# 8K shirt (not published by NeDO): 1-to-4 midpoint subdivision of the 2K shirt.
+python3 "$SCRIPT_DIR/subdivide_shirt.py" "$OUT/manipulation_2k.nedo" "$OUT/manipulation_8k.nedo"
+
 ls -lh "$OUT"

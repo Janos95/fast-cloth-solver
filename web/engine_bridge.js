@@ -1078,10 +1078,13 @@ export class DualEngineSolver extends NedoSolver {
 
         // WHY: 1.5x outer pair headroom accommodates adaptive per-vertex outerR (and F2 caps safely on overflow);
         // narrowband only retains close pairs (<= 65% of vendor EE budget, floored at 131k for tet meshes).
-        const maxOuterVt = Math.ceil(this.maxVtPairs * 1.5);
-        const maxOuterEe = Math.ceil(this.maxEePairs * 1.5);
-        const maxSubVt = this.maxVtPairs;
-        const maxSubEe = Math.max(131072, Math.ceil(this.maxEePairs * 0.65));
+        // The vendor budget is sized for meshes up to ~4k vertices; finer meshes (e.g. the subdivided 8k shirt)
+        // get candidate pairs growing ~quadratically with density, so scale by (V / 4000)^2 above that.
+        const pairScale = Math.max(1, (mesh.vertexCount / 4000) ** 2);
+        const maxOuterVt = Math.ceil(this.maxVtPairs * 1.5 * pairScale);
+        const maxOuterEe = Math.ceil(this.maxEePairs * 1.5 * pairScale);
+        const maxSubVt = Math.ceil(this.maxVtPairs * pairScale);
+        const maxSubEe = Math.max(131072, Math.ceil(this.maxEePairs * 0.65 * pairScale));
 
         // Derive analytic tabletop box from vendor mesh.table geometry (avoid hardcoding dimensions in WGSL)
         let tableCenterY = 0, tableHalfX = 0, tableHalfY = 0, tableHalfZ = 0;

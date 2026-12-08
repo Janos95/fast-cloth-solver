@@ -29,6 +29,6 @@ make
 ./bench all --runs 3              # all 15 benchmark scenes
 
 # WebGPU demo (requires a WebGPU-capable browser)
-./web/fetch_nedo_assets.sh        # fetch NeDO baseline demo assets into web/vendor/
+./web/fetch_nedo_assets.sh        # fetch NeDO baseline demo assets into web/vendor/ (+ derived 8K shirt)
 python3 -m http.server 8000 --directory web
 ```
